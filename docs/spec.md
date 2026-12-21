@@ -13,7 +13,8 @@ Scope: A2A **v1.0 only**. Classification is by JSON-RPC method name and HTTP rou
 | Legacy v0.3 slash methods (`message/send`, `tasks/get`, ...) | rejected, `VERSION_NOT_SUPPORTED` (-32009) |
 | Other JSON-RPC (for example MCP), non-JSON, bodiless requests | passed through |
 | A2A-shaped body that cannot be read strictly: JSON this parser rejects (NaN, trailing data, nesting > 128) but that starts with `{`/`[` or mentions `jsonrpc`; a JSON-RPC batch; an HTTP+JSON send route with an empty or non-object body | rejected, `PARSE_ERROR` (-32700 / HTTP 400). A UTF-8 BOM is stripped first. Plain text and form bodies without `jsonrpc` still pass |
-| gRPC path ending `/SendMessage` or `/SendStreamingMessage` | denied, trailers-only `grpc-status: 7`; other gRPC passes (the real service path is unverified) |
+| `SendMessage` / `SendStreamingMessage` on a service named `A2AService` (any proto package), in any content type: gRPC and gRPC-Web get trailers-only `grpc-status: 7`; Connect (JSON or proto) gets HTTP 403 `permission_denied` | denied |
+| Other gRPC and Connect methods, including a `SendMessage` on another service | passed through |
 
 Routing uses the canonical path: query dropped, percent-decoded (up to three rounds), `.`/`..` and empty segments
 resolved, `\` treated as `/`. Over-matching is the safe direction, so a decoded `/` still splits segments.
@@ -123,5 +124,10 @@ affect the request.
 
 ## Known gaps
 
-- The gRPC service path for A2A v1 is unverified against a real agent.
+- The gRPC match relies on the proto service name `A2AService`. An A2A gRPC service that declares a different
+  name would not be gated for sends. The service name is the A2A v1 proto's; this has not been checked against a
+  real gRPC agent.
+- Caller-facing errors are generic (`blocked by policy`, `Human approval required ...`). Rule names and judge
+  reasons go to the audit sink and the approver only, so an operator who needs the reason to reach the caller
+  must read it from the audit trail.
 - The OpenAI and Gemini Decisions request and reply shapes were checked against the live APIs on 2026-12-21 with the policy's own request bodies (unit tests replay those replies). Live smoke checks for the rest of the flow are not in CI.

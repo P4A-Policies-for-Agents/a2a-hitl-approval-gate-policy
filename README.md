@@ -83,7 +83,9 @@ storage:
 
 JSON-RPC errors are HTTP 200 with `error.data = [google.rpc.ErrorInfo]`. HTTP+JSON errors use the native
 status with `{"error":{code,message,details:[ErrorInfo]}}`. The ErrorInfo `domain` is
-`a2a-hitl-gate.p4a.ai`. Policy-owned denials use JSON-RPC code `-32020` and say what happened in `reason`.
+`a2a-hitl-gate.p4a.ai`. Policy-owned denials use JSON-RPC code `-32020` and carry a fixed `reason` code. The
+human-readable message is generic on purpose: rule names, judge output and judge health stay in the audit sink and
+the approver notice, not in the caller's response.
 
 | `reason` | JSON-RPC code | HTTP |
 | --- | --- | --- |
@@ -96,7 +98,9 @@ status with `{"error":{code,message,details:[ErrorInfo]}}`. The ErrorInfo `domai
 | `REQUEST_TOO_LARGE` | -32600 | 413 |
 | `INVALID_REQUEST` | -32600 | 400 |
 
-gRPC `SendMessage` / `SendStreamingMessage` calls are denied with `grpc-status: 7`; other gRPC passes.
+`SendMessage` / `SendStreamingMessage` on the A2A gRPC service (`service A2AService`, any proto package) are denied
+in the caller's framing: gRPC and gRPC-Web get a trailers-only `grpc-status: 7`; Connect (JSON or proto) gets HTTP
+403 with `{"code":"permission_denied"}`. Other gRPC and Connect methods pass.
 
 ## Build and test
 

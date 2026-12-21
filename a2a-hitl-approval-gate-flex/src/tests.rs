@@ -232,20 +232,64 @@ fn legacy_v03_methods_are_rejected() {
 }
 
 #[test]
-fn grpc_send_is_denied_but_other_grpc_passes() {
+fn grpc_and_connect_sends_to_the_a2a_service_are_denied() {
     let mut rig = rig(RigOpts::default());
+    // gRPC: trailers-only PERMISSION_DENIED.
     let r = rig.send(
         UnitHttpRequest::post()
-            .with_path("/a2a.v1.A2AService/SendMessage")
-            .with_header("content-type", "application/grpc"),
+            .with_path("/lf.a2a.v1.A2AService/SendMessage")
+            .with_header("content-type", "application/grpc+proto"),
     );
     assert_eq!(r.header("grpc-status"), Some("7"));
+    // Connect unary and streaming, in JSON or Connect framing: HTTP 403 with a Connect error body.
+    for (path, ct) in [
+        ("/lf.a2a.v1.A2AService/SendMessage", "application/json"),
+        ("/lf.a2a.v1.A2AService/SendMessage", "application/connect+json"),
+        ("/lf.a2a.v1.A2AService/SendStreamingMessage", "application/connect+proto"),
+    ] {
+        let r = rig.send(UnitHttpRequest::post().with_path(path).with_header("content-type", ct).with_body(String::from("{}")));
+        assert_eq!(r.status_code(), 403, "{path} {ct}");
+        assert_eq!(json_of(&r)["code"], "permission_denied", "{path} {ct}");
+    }
     assert_eq!(rig.forwarded(), 0);
+    // GetTask on the A2A service and a same-named method on another service are not gated.
     let r = rig.send(
-        UnitHttpRequest::post().with_path("/a2a.v1.A2AService/GetTask").with_header("content-type", "application/grpc"),
+        UnitHttpRequest::post().with_path("/lf.a2a.v1.A2AService/GetTask").with_header("content-type", "application/grpc"),
     );
     assert_eq!(r.header("grpc-status"), None);
-    assert_eq!(rig.forwarded(), 1);
+    let r = rig.send(
+        UnitHttpRequest::post().with_path("/acme.chat.v1.Chat/SendMessage").with_header("content-type", "application/grpc"),
+    );
+    assert_eq!(r.header("grpc-status"), None);
+    assert_eq!(rig.forwarded(), 2);
+}
+
+#[test]
+fn caller_sees_no_rule_or_judge_detail() {
+    // Rule block: the caller gets a generic refusal; the rule name stays in the audit trail.
+    let mut plain = rig(RigOpts::default());
+    let v = json_of(&plain.send(send_msg(ALICE, 3, "now DROP TABLE users", None)));
+    assert_eq!(v["error"]["message"], "blocked by policy");
+    assert!(!v.to_string().contains("drop-table"), "{v}");
+    assert!(plain.audits.borrow().iter().any(|a| a.to_string().contains("drop-table")));
+
+    // Escalation: GetTask on the gate shows no rule names or judge reasons; the approver gets them.
+    let mut esc = rig(RigOpts { config: judge_config(json!({})), judge_body: decisions_body(0.8), ..Default::default() });
+    let gate = escalate_as(&mut esc, ALICE);
+    let v = json_of(&esc.send(get_task(ALICE, 2, &gate)));
+    assert!(!v.to_string().contains("destructive_action"), "{v}");
+    assert_eq!(v["result"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert!(esc.notices.borrow()[0]["reason"].as_str().unwrap().contains("destructive_action"));
+
+    // Judge outage: the caller is not told the judge is down.
+    let mut outage = rig(RigOpts {
+        config: judge_config(json!({"judge": {"failMode": "block"}})),
+        judge_status: 500,
+        ..Default::default()
+    });
+    let v = json_of(&outage.send(send_msg(ALICE, 1, "hello", None)));
+    assert_eq!(v["error"]["message"], "blocked by policy");
+    assert!(!v.to_string().contains("judge"), "{v}");
 }
 
 #[test]

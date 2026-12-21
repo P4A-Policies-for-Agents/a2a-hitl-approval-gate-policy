@@ -15,6 +15,9 @@ const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// JSON-RPC code used for every policy-owned denial (the reason carries the specifics).
 pub const POLICY_RPC_CODE: i64 = -32020;
 
+/// Service name the A2A v1 proto declares (`service A2AService`, in package `lf.a2a.v1` or any other).
+const A2A_GRPC_SERVICE: &str = "A2AService";
+
 // v1 JSON-RPC method names.
 pub const SEND_MESSAGE: &str = "SendMessage";
 pub const SEND_STREAMING_MESSAGE: &str = "SendStreamingMessage";
@@ -201,17 +204,20 @@ pub fn classify(http_method: &str, path: &str, content_type: &str, body: &[u8]) 
     let path = normalize_path(path);
     let ct = content_type.to_ascii_lowercase();
 
-    if ct.starts_with("application/grpc") {
-        return if path.ends_with("/SendMessage") || path.ends_with("/SendStreamingMessage") {
-            Classified::GrpcSend
-        } else {
-            Classified::Pass
-        };
-    }
-
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let last = segs.last().copied().unwrap_or("");
     let prev = if segs.len() >= 2 { segs[segs.len() - 2] } else { "" };
+
+    // gRPC (and Connect / gRPC-Web, which share the `/<service>/<method>` path shape) for the
+    // A2A service. Matched on the spec's service name (`service A2AService`, in any proto
+    // package) and the message-sending methods, whatever the content type, so a plain-JSON
+    // Connect unary call cannot slip past the gate. Other services are not A2A traffic.
+    if prev.ends_with(A2A_GRPC_SERVICE) && (last == "SendMessage" || last == "SendStreamingMessage") {
+        return Classified::GrpcSend;
+    }
+    if ct.starts_with("application/grpc") {
+        return Classified::Pass;
+    }
 
     // HTTP+JSON routes. A tenant prefix may precede the route, so match on the tail.
     if http_method == "POST" && last == "message:send" {
@@ -398,8 +404,18 @@ pub fn error_response(wire: &Wire, fail: Fail, detail: &str) -> Response {
     }
 }
 
+/// Denial of a message-sending call on the A2A gRPC service, in the caller's own framing:
+/// gRPC and gRPC-Web get a trailers-only `PERMISSION_DENIED`; anything else (Connect unary or
+/// streaming, or a plain-JSON Connect call) gets HTTP 403 with a Connect error body.
+pub fn send_denied_response(content_type: &str, detail: &str) -> Response {
+    if content_type.to_ascii_lowercase().starts_with("application/grpc") {
+        return grpc_denied_response(detail);
+    }
+    json_response(403, &json!({ "code": "permission_denied", "message": detail }))
+}
+
 /// gRPC trailers-only denial (`PERMISSION_DENIED`).
-pub fn grpc_denied_response(detail: &str) -> Response {
+fn grpc_denied_response(detail: &str) -> Response {
     Response::new(200).with_headers(vec![
         ("content-type".to_string(), "application/grpc".to_string()),
         ("grpc-status".to_string(), "7".to_string()),
@@ -599,12 +615,27 @@ mod tests {
 
     #[test]
     fn grpc_send_is_denied_others_pass() {
-        assert!(matches!(
-            classify("POST", "/lf.a2a.v1.A2AService/SendMessage", "application/grpc+proto", b""),
-            Classified::GrpcSend
-        ));
+        // A2A service sends are denied in every framing: gRPC, Connect (unary and streaming, JSON or proto).
+        for (path, ct) in [
+            ("/lf.a2a.v1.A2AService/SendMessage", "application/grpc+proto"),
+            ("/lf.a2a.v1.A2AService/SendMessage", "application/json"),
+            ("/lf.a2a.v1.A2AService/SendMessage", "application/connect+json"),
+            ("/lf.a2a.v1.A2AService/SendStreamingMessage", "application/connect+proto"),
+            ("/a2a.v1.A2AService/SendMessage", "application/grpc-web"),
+        ] {
+            assert!(matches!(classify("POST", path, ct, b"{}"), Classified::GrpcSend), "{path} {ct}");
+        }
+        // Other methods on the A2A service, and a same-named method on another service, are not gated.
         assert!(matches!(
             classify("POST", "/lf.a2a.v1.A2AService/GetTask", "application/grpc", b""),
+            Classified::Pass
+        ));
+        assert!(matches!(
+            classify("POST", "/acme.chat.v1.Chat/SendMessage", "application/grpc", b""),
+            Classified::Pass
+        ));
+        assert!(matches!(
+            classify("POST", "/acme.chat.v1.Chat/SendMessage", "application/json", b"{}"),
             Classified::Pass
         ));
     }
@@ -615,5 +646,12 @@ mod tests {
         assert_eq!(r.status_code(), 200);
         let r = error_response(&Wire::Http, Fail::ApprovalRejected, "no");
         assert_eq!(r.status_code(), 403);
+    }
+
+    #[test]
+    fn send_denied_response_follows_the_callers_framing() {
+        // gRPC trailers-only (HTTP 200, grpc-status in headers); Connect errors are HTTP 403.
+        assert_eq!(send_denied_response("application/grpc+proto", "no").status_code(), 200);
+        assert_eq!(send_denied_response("application/connect+json", "no").status_code(), 403);
     }
 }

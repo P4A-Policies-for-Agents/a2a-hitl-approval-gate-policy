@@ -89,10 +89,8 @@ fn gate_task(rec: &Record) -> Value {
     let (state, text, ts) = match rec.state {
         State::Pending => (
             "TASK_STATE_INPUT_REQUIRED",
-            format!(
-                "Human approval required before this request can proceed ({}). Poll GetTask with this task id; once approved, resend the message with message.taskId set to this task id.",
-                rec.reason
-            ),
+            // Caller-facing: no rule names or judge output. Those go to the approver and the audit sink.
+            "Human approval required before this request can proceed. Poll GetTask with this task id; once approved, resend the message with message.taskId set to this task id.".to_string(),
             rec.created_at,
         ),
         State::Approved => (
@@ -100,7 +98,7 @@ fn gate_task(rec: &Record) -> Value {
             "Approved. Resend the original message with message.taskId set to this task id to proceed.".to_string(),
             rec.decided_at,
         ),
-        State::Rejected => ("TASK_STATE_REJECTED", format!("Rejected: {}", rec.reason), rec.decided_at.max(rec.created_at)),
+        State::Rejected => ("TASK_STATE_REJECTED", "Rejected.".to_string(), rec.decided_at.max(rec.created_at)),
         State::Expired => ("TASK_STATE_REJECTED", "Approval timed out.".to_string(), rec.expires_at),
         State::Canceled => ("TASK_STATE_CANCELED", "Canceled by the caller.".to_string(), rec.decided_at.max(rec.created_at)),
         State::Consumed => ("TASK_STATE_COMPLETED", "Approved and forwarded.".to_string(), rec.decided_at.max(rec.created_at)),
@@ -174,7 +172,10 @@ pub async fn request_filter<S: DataStorage>(
             ));
         }
         Classified::GrpcSend => {
-            return Flow::Break(a2a::grpc_denied_response("A2A gRPC SendMessage is not supported by the HITL gate"));
+            return Flow::Break(a2a::send_denied_response(
+                &content_type,
+                "A2A message sending over gRPC is not supported by the HITL gate",
+            ));
         }
         Classified::A2a { wire, op, params, task_id } => (wire, op, params, task_id),
     };
@@ -252,7 +253,9 @@ pub async fn request_filter<S: DataStorage>(
                 },
             )
             .await;
-            Flow::Break(a2a::error_response(&wire, Fail::Blocked, &format!("blocked by policy: {}", verdict.reason())))
+            // The rule names and judge reasons are kept for the audit event above and the approver;
+            // the caller learns only that the request was refused (no policy catalogue, no judge state).
+            Flow::Break(a2a::error_response(&wire, Fail::Blocked, "blocked by policy"))
         }
         Severity::Escalate => {
             Flow::Break(escalate(&hitl, &http, config, settings, &wire, op, &params, &body, &route, &principal, now, &verdict).await)
@@ -600,7 +603,7 @@ async fn handle_continuation<S: DataStorage>(
     Continuation::Respond(match rec.state {
         State::Pending => task_reply(wire, op, gate_task(&rec)),
         State::Rejected | State::Canceled => {
-            a2a::error_response(wire, Fail::ApprovalRejected, &format!("approval was not granted: {}", rec.reason))
+            a2a::error_response(wire, Fail::ApprovalRejected, "approval was not granted")
         }
         State::Expired => a2a::error_response(wire, Fail::ApprovalTimedOut, "approval timed out"),
         State::Consumed => a2a::error_response(wire, Fail::ApprovalConsumed, "approval was already used"),
