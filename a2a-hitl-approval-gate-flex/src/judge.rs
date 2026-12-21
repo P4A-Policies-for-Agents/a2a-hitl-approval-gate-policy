@@ -589,4 +589,25 @@ mod tests {
         assert!(parse_response(&settings(Provider::Gemini), 200, blocked.as_bytes()).is_err());
         assert!(parse_response(&settings(Provider::Gemini), 200, b"{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"nope\"}]}}]}").is_err());
     }
+
+    // Real replies captured from the live APIs (2026-12-21), trimmed to the fields the parsers read.
+    #[test]
+    fn live_openai_decisions_reply_parses() {
+        let mut s = settings(Provider::OpenAiDecisions);
+        s.questions.truncate(2);
+        let reply = br#"{"model":"gpt-6-luna","answers":[{"type":"predicate","name":"destructive_action","probability":1.0},{"type":"predicate","name":"data_exfiltration","probability":0.0}],"usage":{"input_tokens":371,"total_tokens":371}}"#;
+        let v = parse_response(&s, 200, reply).unwrap();
+        assert_eq!(v.severity, Severity::Escalate); // default questions have no blockAt
+        assert!(v.reasons[0].starts_with("destructive_action"));
+    }
+
+    #[test]
+    fn live_gemini_decisions_reply_parses() {
+        let mut s = settings(Provider::GeminiDecisions);
+        s.questions.truncate(2);
+        let reply = br#"{"answers":{"destructive_action":{"confidence":0.98,"noul":0.9845709848460048,"type":"noul"},"data_exfiltration":{"confidence":0.98,"noul":0.018540870454604855,"type":"noul"}},"usage":{"total_input_tokens":189,"total_output_tokens":0}}"#;
+        let v = parse_response(&s, 200, reply).unwrap();
+        assert_eq!(v.severity, Severity::Escalate);
+        assert!(v.reasons[0].starts_with("destructive_action"));
+    }
 }

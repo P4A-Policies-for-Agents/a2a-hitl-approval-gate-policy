@@ -7,3 +7,4 @@ playground/config/custom-policies/*
 
 # local secrets
 .env
+.DS_Store

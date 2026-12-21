@@ -117,4 +117,4 @@ affect the request.
 ## Known gaps
 
 - The gRPC service path for A2A v1 is unverified against a real agent.
-- The OpenAI and Gemini Decisions wire formats are built from the public guides and not yet checked against live calls.
+- The OpenAI and Gemini Decisions request and reply shapes were checked against the live APIs on 2026-12-21 with the policy's own request bodies (unit tests replay those replies). Live smoke checks for the rest of the flow are not in CI.
