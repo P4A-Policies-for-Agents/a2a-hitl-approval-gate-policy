@@ -31,8 +31,15 @@ a2a-hitl-approval-gate-policy/
    with `message.taskId` = gate id. If approved, the stored original body is forwarded (with the new
    JSON-RPC `id`) and the approval is consumed. A second replay is refused.
 
-Approvals are bound to the original caller (hash of `principalHeader`), operation and wire binding, so a
-different caller cannot resume or replay someone else's call.
+Approvals are bound to the original caller (hash of `principalHeader`), operation, wire binding and route
+(canonical path, tenant prefix included), so a different caller, or the same call on another route, cannot
+resume or replay someone else's call.
+
+Hardening: request paths are percent-decoded and dot-segments resolved before routing (so `/message%3Asend`
+is still `message:send`); an A2A-shaped body the gateway cannot read strictly (invalid JSON, NaN, over-deep
+nesting, a JSON-RPC batch, an empty or non-object HTTP+JSON send body) is rejected with `PARSE_ERROR`
+instead of passed through; a request larger than the judge's `maxInputBytes` is escalated even if the judge
+answers `allow` on the visible part; `callbackPath: /` is refused at configure time.
 
 ## Configuration
 

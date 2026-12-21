@@ -137,12 +137,13 @@ pub async fn request_filter<S: DataStorage>(
     let principal_raw = state.handler().header(&settings.principal_header);
     let authorization = state.handler().header("authorization");
     let principal = store::principal_fingerprint(principal_raw.as_deref());
-    let path_only = path.split('?').next().unwrap_or("");
+    // Canonical path (decoded, dot-segments resolved): used for routing and for route binding.
+    let route = a2a::normalize_path(&path);
 
     let hitl = HitlStore::new(storage);
 
     // 1. Approval callback endpoint.
-    if let Some(id) = path_only
+    if let Some(id) = route
         .strip_prefix(settings.approval.callback_path.as_str())
         .and_then(|rest| rest.strip_prefix('/'))
     {
@@ -163,6 +164,13 @@ pub async fn request_filter<S: DataStorage>(
                 &wire,
                 Fail::VersionNotSupported,
                 "this gateway accepts A2A protocol v1.0 only",
+            ));
+        }
+        Classified::Malformed(wire) => {
+            return Flow::Break(a2a::error_response(
+                &wire,
+                Fail::ParseError,
+                "request body is not a well-formed A2A JSON message",
             ));
         }
         Classified::GrpcSend => {
@@ -188,7 +196,7 @@ pub async fn request_filter<S: DataStorage>(
 
     // 4. Continuation of a gate task.
     if let Some(id) = a2a::message_task_id(&params).filter(|id| a2a::is_gate_id(id)) {
-        return match handle_continuation(&hitl, &http, config, settings, &wire, op, &id, &principal, now).await {
+        return match handle_continuation(&hitl, &http, config, settings, &wire, op, &id, &route, &principal, now).await {
             Continuation::Respond(resp) => Flow::Break(resp),
             Continuation::Forward(stored) => {
                 let new_body = prepare_forward_body(&wire, &stored);
@@ -247,7 +255,7 @@ pub async fn request_filter<S: DataStorage>(
             Flow::Break(a2a::error_response(&wire, Fail::Blocked, &format!("blocked by policy: {}", verdict.reason())))
         }
         Severity::Escalate => {
-            Flow::Break(escalate(&hitl, &http, config, settings, &wire, op, &params, &body, &principal, now, &verdict).await)
+            Flow::Break(escalate(&hitl, &http, config, settings, &wire, op, &params, &body, &route, &principal, now, &verdict).await)
         }
     }
 }
@@ -368,14 +376,23 @@ async fn run_judge(
     let Some(service) = service else {
         return fail("no judge service".into());
     };
+    // The judge only sees a bounded prefix of an oversized input, so a benign "allow" says
+    // nothing about the rest. Never let padding blind the judge: such a request is at least
+    // escalated, whatever the judge answers (a judge "block" on the prefix still blocks).
+    let truncated = judge::input_exceeds_limit(js, input);
     let req = judge::build_request(js, ctx, input);
-    match post_json(http, service, &req.path, &req.headers, &req.body, js.timeout_ms).await {
+    let (sev, mut reasons) = match post_json(http, service, &req.path, &req.headers, &req.body, js.timeout_ms).await {
         Err(e) => fail(e),
         Ok((status, body)) => match judge::parse_response(js, status, &body) {
             Ok(v) => (v.severity, v.reasons),
             Err(e) => fail(e),
         },
+    };
+    if truncated && sev < Severity::Escalate {
+        reasons.push("input exceeded judge.maxInputBytes and was only partly assessed".to_string());
+        return (Severity::Escalate, reasons);
     }
+    (sev, reasons)
 }
 
 // ── escalation ──────────────────────────────────────────────────────────────────────────────
@@ -390,6 +407,7 @@ async fn escalate<S: DataStorage>(
     op: Op,
     params: &Value,
     body: &[u8],
+    route: &str,
     principal: &str,
     now: u64,
     verdict: &Verdict,
@@ -404,6 +422,7 @@ async fn escalate<S: DataStorage>(
         op: op.name().to_string(),
         rpc: matches!(wire, Wire::Rpc(_)),
         body: body.to_vec(),
+        path: route.to_string(),
         state: State::Pending,
         created_at: now,
         expires_at: now + settings.approval.ttl_secs,
@@ -502,13 +521,18 @@ async fn handle_continuation<S: DataStorage>(
     wire: &Wire,
     op: Op,
     id: &str,
+    route: &str,
     principal: &str,
     now: u64,
 ) -> Continuation {
     let allow_on_timeout = settings.approval.timeout_action == TimeoutAction::Allow;
     let outcome = hitl
         .update(id, now, |r| {
-            if r.principal != principal || r.op != op.name() || r.rpc != matches!(wire, Wire::Rpc(_)) {
+            if r.principal != principal
+                || r.op != op.name()
+                || r.rpc != matches!(wire, Wire::Rpc(_))
+                || r.path != route
+            {
                 return Write::Skip;
             }
             match r.state {
@@ -544,6 +568,13 @@ async fn handle_continuation<S: DataStorage>(
             wire,
             Fail::InvalidRequest,
             "continuation must use the same operation and binding as the original request",
+        ));
+    }
+    if rec.path != route {
+        return Continuation::Respond(a2a::error_response(
+            wire,
+            Fail::InvalidRequest,
+            "continuation must be sent to the same route as the original request",
         ));
     }
     if consumed {

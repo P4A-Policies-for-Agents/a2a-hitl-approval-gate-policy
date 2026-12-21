@@ -15,6 +15,7 @@ spec:
   policies:
     - policyRef:
         name: a2a-hitl-approval-gate-flex-v1-0 # This value will be overriden during 'make run' execution
+        namespace: default
       config:
         mode: rules
         rules:

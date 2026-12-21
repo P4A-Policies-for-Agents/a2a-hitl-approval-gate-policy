@@ -12,7 +12,11 @@ Scope: A2A **v1.0 only**. Classification is by JSON-RPC method name and HTTP rou
 | HTTP+JSON `POST /message:send`, `/message:stream`, `GET /tasks/{id}`, `POST /tasks/{id}:cancel`, `:subscribe` | same as the JSON-RPC equivalents; a tenant prefix is allowed, so the tail is matched |
 | Legacy v0.3 slash methods (`message/send`, `tasks/get`, ...) | rejected, `VERSION_NOT_SUPPORTED` (-32009) |
 | Other JSON-RPC (for example MCP), non-JSON, bodiless requests | passed through |
+| A2A-shaped body that cannot be read strictly: JSON this parser rejects (NaN, trailing data, nesting > 128) but that starts with `{`/`[` or mentions `jsonrpc`; a JSON-RPC batch; an HTTP+JSON send route with an empty or non-object body | rejected, `PARSE_ERROR` (-32700 / HTTP 400). A UTF-8 BOM is stripped first. Plain text and form bodies without `jsonrpc` still pass |
 | gRPC path ending `/SendMessage` or `/SendStreamingMessage` | denied, trailers-only `grpc-status: 7`; other gRPC passes (the real service path is unverified) |
+
+Routing uses the canonical path: query dropped, percent-decoded (up to three rounds), `.`/`..` and empty segments
+resolved, `\` treated as `/`. Over-matching is the safe direction, so a decoded `/` still splits segments.
 
 Send bodies larger than `maxRequestBytes` get `REQUEST_TOO_LARGE`, checked after classification so
 non-send traffic is never limited.
@@ -35,7 +39,9 @@ instructions fall back to built-in text only when unset). Allowed placeholders: 
 `{{transport}}`, `{{contextId}}`, `{{principal}}`, `{{matchedRules}}`. Unknown placeholders, and
 `{{request}}`, are rejected at configure time: the untrusted request never enters the system prompt.
 The request is sent as a separate user/input turn, optionally narrowed by `inputSelector` (a null or failing
-selector falls back to `params`), and cut to `maxInputBytes`.
+selector falls back to `params`), and cut to `maxInputBytes`. A cut input can hide risky content behind padding, so a request whose input exceeded
+`maxInputBytes` is never allowed on the judge's say-so: the verdict is raised to at least `escalate` (a judge
+`block` still blocks), independent of `failMode`.
 
 Providers:
 
@@ -95,8 +101,9 @@ A follow-up send with `message.taskId` = gate id:
 | Consumed | `APPROVAL_ALREADY_USED` |
 | Approved | CAS to Consumed, then forward the stored original body with the current request's JSON-RPC `id` |
 
-The caller principal (hash of `principalHeader`), operation and wire binding must equal the stored ones
-(operation or binding mismatch: `INVALID_REQUEST`; principal mismatch or unknown id: `TASK_NOT_FOUND`).
+The caller principal (hash of `principalHeader`), operation, wire binding and canonical route path (tenant
+prefix included) must equal the stored ones (operation, binding or route mismatch: `INVALID_REQUEST`, approval
+not consumed; principal mismatch or unknown id: `TASK_NOT_FOUND`).
 Storage errors fail closed (`APPROVAL_STORE_UNAVAILABLE`).
 
 `GetTask` on a gate id returns the gate Task for the caller. `CancelTask` on a gate id sets Canceled

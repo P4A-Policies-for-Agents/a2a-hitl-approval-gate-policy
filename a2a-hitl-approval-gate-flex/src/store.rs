@@ -49,6 +49,9 @@ pub struct Record {
     pub op: String,
     /// True when the stored request arrived as JSON-RPC (false: HTTP+JSON).
     pub rpc: bool,
+    /// Canonical request path (`a2a::normalize_path`, tenant prefix included) the request was
+    /// escalated on; a continuation must arrive on the same route.
+    pub path: String,
     /// Original request body, replayed on approved continuation.
     pub body: Vec<u8>,
     pub state: State,
@@ -186,6 +189,7 @@ mod tests {
             principal: principal_fingerprint(Some("Bearer abc")),
             op: "SendMessage".into(),
             rpc: true,
+            path: "/".into(),
             body: b"{\"x\":1}".to_vec(),
             state: State::Pending,
             created_at: 100,

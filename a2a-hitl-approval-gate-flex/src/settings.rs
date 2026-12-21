@@ -105,6 +105,12 @@ impl Settings {
                 MIN_CALLBACK_SECRET_BYTES
             ));
         }
+        let callback_path =
+            norm_path(ac.callback_path.as_deref().unwrap_or(""), "/a2a-hitl/decision").trim_end_matches('/').to_string();
+        if callback_path.is_empty() {
+            // "/" would make every request path a callback; refuse rather than shadow the API.
+            return Err("approvalChannel.callbackPath must name a sub-path, not '/'".into());
+        }
         let timeout_action = match ac.timeout_action.as_deref().unwrap_or("deny") {
             "deny" => TimeoutAction::Deny,
             "allow" => TimeoutAction::Allow,
@@ -113,9 +119,7 @@ impl Settings {
         let approval = ApprovalSettings {
             path: norm_path(ac.path.as_deref().unwrap_or("/"), "/"),
             timeout_ms: positive(ac.timeout_ms, 5000, 1),
-            callback_path: norm_path(ac.callback_path.as_deref().unwrap_or(""), "/a2a-hitl/decision")
-                .trim_end_matches('/')
-                .to_string(),
+            callback_path,
             callback_secret: ac.callback_secret.clone(),
             ttl_secs: positive(ac.approval_ttl_seconds, 3600, MIN_APPROVAL_TTL_SECS),
             include_request: ac.include_request.unwrap_or(true),

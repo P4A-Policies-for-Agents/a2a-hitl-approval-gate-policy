@@ -99,11 +99,16 @@ pub enum Classified {
     Legacy(Wire),
     /// gRPC `SendMessage` / `SendStreamingMessage`: deny.
     GrpcSend,
+    /// Looks like A2A traffic but the body cannot be read strictly (invalid JSON, a BOM-less
+    /// non-object, an empty send body, ...). Rejected, because a lenient backend parser could
+    /// still act on it while this policy could not classify it.
+    Malformed(Wire),
     /// An A2A v1 operation.
     A2a {
         wire: Wire,
         op: Op,
-        /// JSON-RPC `params`, or the whole body for HTTP+JSON. `Null` when absent/unparseable.
+        /// JSON-RPC `params`, or the whole body for HTTP+JSON. `Null` when absent (task ops only;
+        /// an unparseable body is `Classified::Malformed`).
         params: Value,
         /// Task id from the route (`/tasks/{id}...`) or from `params.id` (JSON-RPC task ops).
         task_id: Option<String>,
@@ -114,9 +119,86 @@ fn strip_query(path: &str) -> &str {
     path.split('?').next().unwrap_or(path)
 }
 
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Canonical form of a request path used for every routing decision and for route binding:
+/// query dropped, percent-decoded (repeatedly, so double encoding cannot hide a route),
+/// `.`/`..` segments resolved, empty segments removed. Always starts with `/`.
+pub fn normalize_path(path: &str) -> String {
+    let mut p = strip_query(path).to_string();
+    for _ in 0..3 {
+        let d = percent_decode_once(&p);
+        if d == p {
+            break;
+        }
+        p = d;
+    }
+    // A decoded `?` or `#` is data in the original request, not a delimiter, but treating it as
+    // one here only over-matches (more traffic is classified), which is the safe direction.
+    let p = strip_query(&p).to_string();
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// A body this policy cannot read strictly is still a threat when a lenient backend parser could
+/// read it: it is treated as A2A-shaped when it opens like a JSON object/array (after an optional
+/// BOM and whitespace) or mentions the `jsonrpc` key. Anything else (plain text, form data, ...)
+/// is not A2A traffic and passes untouched.
+fn mentions_jsonrpc(body: &[u8]) -> bool {
+    body.windows(7).any(|w| w == b"jsonrpc")
+}
+
+fn looks_like_json_message(body: &[u8]) -> bool {
+    let b = body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(body);
+    let first = b.iter().find(|c| !c.is_ascii_whitespace());
+    matches!(first, Some(b'{') | Some(b'[')) || mentions_jsonrpc(b)
+}
+
+/// Strict parse. A UTF-8 byte-order mark is stripped (lenient backends accept it). Anything
+/// serde_json rejects (NaN/Infinity, nesting deeper than its limit, trailing garbage, ...) is an
+/// error, never an empty value.
+fn parse_body(body: &[u8]) -> Option<Value> {
+    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(body);
+    serde_json::from_slice::<Value>(body).ok()
+}
+
 /// Classify a request by method name and path (never by the `A2A-Version` header).
 pub fn classify(http_method: &str, path: &str, content_type: &str, body: &[u8]) -> Classified {
-    let path = strip_query(path);
+    let path = normalize_path(path);
     let ct = content_type.to_ascii_lowercase();
 
     if ct.starts_with("application/grpc") {
@@ -153,35 +235,51 @@ pub fn classify(http_method: &str, path: &str, content_type: &str, body: &[u8]) 
     }
 
     // JSON-RPC.
-    if http_method == "POST" {
-        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
-            if obj.contains_key("jsonrpc") {
-                if let Some(Value::String(m)) = obj.get("method") {
-                    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-                    if let Some(op) = Op::from_method(m) {
-                        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                        let task_id = if op.is_send() {
-                            None
-                        } else {
-                            params.get("id").and_then(|v| v.as_str()).map(String::from)
-                        };
-                        return Classified::A2a { wire: Wire::Rpc(id), op, params, task_id };
-                    }
-                    if LEGACY_METHODS.contains(&m.as_str()) {
-                        return Classified::Legacy(Wire::Rpc(id));
+    if http_method == "POST" && !body.is_empty() {
+        return match parse_body(body) {
+            Some(Value::Object(obj)) => {
+                if obj.contains_key("jsonrpc") {
+                    if let Some(Value::String(m)) = obj.get("method") {
+                        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+                        if let Some(op) = Op::from_method(m) {
+                            let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                            let task_id = if op.is_send() {
+                                None
+                            } else {
+                                params.get("id").and_then(|v| v.as_str()).map(String::from)
+                            };
+                            return Classified::A2a { wire: Wire::Rpc(id), op, params, task_id };
+                        }
+                        if LEGACY_METHODS.contains(&m.as_str()) {
+                            return Classified::Legacy(Wire::Rpc(id));
+                        }
                     }
                 }
+                Classified::Pass
             }
-        }
+            // Valid JSON that is not an object: only a JSON-RPC batch matters here.
+            Some(_) if mentions_jsonrpc(body) => Classified::Malformed(Wire::Rpc(Value::Null)),
+            Some(_) => Classified::Pass,
+            // JSON this parser rejects but a lenient backend parser may accept.
+            None if looks_like_json_message(body) => Classified::Malformed(Wire::Rpc(Value::Null)),
+            None => Classified::Pass,
+        };
     }
     Classified::Pass
 }
 
 fn http_op(op: Op, body: &[u8], task_id: Option<String>) -> Classified {
+    // Send operations carry a required JSON object; task operations may have no body at all.
     let params = if body.is_empty() {
+        if op.is_send() {
+            return Classified::Malformed(Wire::Http);
+        }
         Value::Null
     } else {
-        serde_json::from_slice::<Value>(body).unwrap_or(Value::Null)
+        match parse_body(body) {
+            Some(v @ Value::Object(_)) => v,
+            _ => return Classified::Malformed(Wire::Http),
+        }
     };
     Classified::A2a { wire: Wire::Http, op, params, task_id }
 }
@@ -223,6 +321,7 @@ pub enum Fail {
     VersionNotSupported,
     TooLarge,
     InvalidRequest,
+    ParseError,
 }
 
 struct FailInfo {
@@ -246,6 +345,7 @@ impl Fail {
             Fail::VersionNotSupported => (-32009, 400, "VERSION_NOT_SUPPORTED"),
             Fail::TooLarge => (-32600, 413, "REQUEST_TOO_LARGE"),
             Fail::InvalidRequest => (-32600, 400, "INVALID_REQUEST"),
+            Fail::ParseError => (-32700, 400, "PARSE_ERROR"),
         };
         FailInfo { rpc_code, http_status, reason }
     }
@@ -392,6 +492,88 @@ mod tests {
             Classified::Pass
         ));
         assert!(matches!(classify("POST", "/x", "application/json", b"not json"), Classified::Pass));
+        assert!(matches!(classify("POST", "/x", "application/json", b"[1,2]"), Classified::Pass));
+        assert!(matches!(classify("POST", "/x", "text/plain", b"hello"), Classified::Pass));
+    }
+
+    #[test]
+    fn unreadable_a2a_shaped_bodies_are_malformed() {
+        let ok = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{}}"#;
+        // BOM is tolerated by lenient backends: strip it and classify normally.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(ok);
+        assert!(matches!(classify("POST", "/", "application/json", &bom), Classified::A2a { .. }));
+        // NaN, trailing garbage, deep nesting: strict parser fails -> rejected, not passed.
+        for bad in [
+            &br#"{"jsonrpc":"2.0","id":NaN,"method":"SendMessage","params":{}}"#[..],
+            &br#"{"jsonrpc":"2.0","method":"SendMessage","params":{}} trailing"#[..],
+            &b"{\"a\": "[..],
+        ] {
+            assert!(matches!(classify("POST", "/", "application/json", bad), Classified::Malformed(Wire::Rpc(_))));
+        }
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"SendMessage","params":{}}}"#, deep);
+        assert!(matches!(classify("POST", "/", "text/plain", body.as_bytes()), Classified::Malformed(_)));
+        // A JSON-RPC batch is not supported.
+        assert!(matches!(
+            classify("POST", "/", "application/json", format!("[{}]", String::from_utf8_lossy(ok)).as_bytes()),
+            Classified::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn http_send_needs_a_json_object_body() {
+        for path in ["/message:send", "/message:stream", "/t/message:send"] {
+            for body in [&b""[..], b"nope", b"[1]", b"\"s\"", b"{\"a\":NaN}"] {
+                assert!(
+                    matches!(classify("POST", path, "application/json", body), Classified::Malformed(Wire::Http)),
+                    "{path} {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+        // Task operations may legitimately have no body.
+        assert!(matches!(classify("POST", "/tasks/t1:cancel", "", b""), Classified::A2a { .. }));
+        assert!(matches!(classify("POST", "/tasks/t1:cancel", "application/json", b"{x"), Classified::Malformed(_)));
+    }
+
+    #[test]
+    fn encoded_and_dotted_paths_classify_like_the_plain_route() {
+        for path in [
+            "/message%3Asend",
+            "/message%3asend",
+            "/%6Dessage:send",
+            "/a/../message:send",
+            "/./message:send",
+            "//message:send",
+            "/message%253Asend",
+            "/x/%2e%2e/message:send?q=1",
+        ] {
+            assert!(
+                matches!(classify("POST", path, "application/json", b"{}"), Classified::A2a { op: Op::SendMessage, .. }),
+                "{path}"
+            );
+        }
+        match classify("POST", "/tasks/hitl-ab%63:cancel", "application/json", b"{}") {
+            Classified::A2a { op: Op::CancelTask, task_id, .. } => assert_eq!(task_id.as_deref(), Some("hitl-abc")),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            classify("POST", "/lf.a2a.v1.A2AService/Send%4Dessage", "application/grpc", b""),
+            Classified::GrpcSend
+        ));
+        // Bad escapes and invalid UTF-8 never panic.
+        let _ = classify("POST", "/%zz/%/%f", "", b"");
+        let _ = classify("POST", "/%ff%fe/message:send", "", b"{}");
+    }
+
+    #[test]
+    fn normalize_path_is_canonical() {
+        assert_eq!(normalize_path("/a/b/../c/?x=1"), "/a/c");
+        assert_eq!(normalize_path("/%61/./b//"), "/a/b");
+        assert_eq!(normalize_path(""), "/");
+        assert_eq!(normalize_path("/.."), "/");
+        assert_eq!(normalize_path("/a\\b"), "/a/b");
     }
 
     #[test]

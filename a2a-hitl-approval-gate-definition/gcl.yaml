@@ -138,6 +138,7 @@ spec:
                 attributes: false
             maxInputBytes:
               type: integer
+              description: "Cap on the request bytes sent to the judge. A larger input is cut and the request is escalated even if the judge allows."
               default: 16384
               minimum: 256
     approvalChannel:
@@ -157,7 +158,7 @@ spec:
           minimum: 100
         callbackPath:
           type: string
-          description: "Gateway path that receives signed decisions. The approval id is appended."
+          description: "Gateway path that receives signed decisions. The approval id is appended. Must be a sub-path (not /); it is matched on the decoded path."
           default: /a2a-hitl/decision
         callbackSecret:
           type: string

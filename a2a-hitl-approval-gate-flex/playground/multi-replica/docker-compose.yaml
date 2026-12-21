@@ -1,0 +1,28 @@
+# Copyright 2026 Salesforce, Inc. All rights reserved.
+# Two Omni (Flex) Gateway replicas sharing one Redis, to exercise `storage.mode: remote`.
+# Setup (run from the flex dir): `make build`, copy playground/config/registration.yaml here
+# (or generate one with `make playground/config/registration.yaml`), copy the installed policy
+# from playground/config/custom-policies into config/custom-policies, then run
+# `docker compose up` from this folder. Ports 8081 and 8082 must be free; stop the single-replica
+# playground first.
+version: "3.3"
+
+services:
+  flex-a:
+    image: ${PDK_TEST_FLEX_IMAGE_NAME:-mulesoft/flex-gateway}:${PDK_TEST_FLEX_IMAGE_VERSION:-1.13.0}
+    ports:
+      - 8081:8081
+    volumes:
+      - ./config:/usr/local/share/mulesoft/flex-gateway/conf.d/
+    depends_on: [redis, backend]
+  flex-b:
+    image: ${PDK_TEST_FLEX_IMAGE_NAME:-mulesoft/flex-gateway}:${PDK_TEST_FLEX_IMAGE_VERSION:-1.13.0}
+    ports:
+      - 8082:8081
+    volumes:
+      - ./config:/usr/local/share/mulesoft/flex-gateway/conf.d/
+    depends_on: [redis, backend]
+  redis:
+    image: redis:7
+  backend:
+    image: kennethreitz/httpbin
