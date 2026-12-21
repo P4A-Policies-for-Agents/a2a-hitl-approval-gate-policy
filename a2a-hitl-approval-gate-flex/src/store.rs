@@ -133,7 +133,11 @@ impl<'a, S: DataStorage> HitlStore<'a, S> {
     }
 
     pub async fn create(&self, record: &Record) -> Result<(), StoreError> {
-        match self.storage.store(&key(&record.approval_id), &StoreMode::Absent, record).await {
+        match self
+            .storage
+            .store(&key(&record.approval_id), &StoreMode::Absent, record)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(DataStorageError::CasMismatch) => Err(StoreError::Exists),
             Err(e) => Err(e.into()),
@@ -153,7 +157,12 @@ impl<'a, S: DataStorage> HitlStore<'a, S> {
 
     /// Read-modify-write with CAS retries. The closure sees the record with lazy expiry
     /// applied and returns whether to persist its mutation.
-    pub async fn update<F>(&self, approval_id: &str, now: u64, mut f: F) -> Result<Updated, StoreError>
+    pub async fn update<F>(
+        &self,
+        approval_id: &str,
+        now: u64,
+        mut f: F,
+    ) -> Result<Updated, StoreError>
     where
         F: FnMut(&mut Record) -> Write,
     {
@@ -225,7 +234,10 @@ mod tests {
         let s = MockStorage::new();
         let st = HitlStore::new(&s);
         st.create(&rec("hitl-1", 200)).await.unwrap();
-        assert_eq!(st.create(&rec("hitl-1", 200)).await, Err(StoreError::Exists));
+        assert_eq!(
+            st.create(&rec("hitl-1", 200)).await,
+            Err(StoreError::Exists)
+        );
         let got = st.get("hitl-1", 150).await.unwrap().unwrap();
         assert_eq!(got.state, State::Pending);
         assert!(st.get("nope", 150).await.unwrap().is_none());
@@ -236,11 +248,17 @@ mod tests {
         let s = MockStorage::new();
         let st = HitlStore::new(&s);
         st.create(&rec("hitl-1", 200)).await.unwrap();
-        assert_eq!(st.get("hitl-1", 200).await.unwrap().unwrap().state, State::Expired);
+        assert_eq!(
+            st.get("hitl-1", 200).await.unwrap().unwrap().state,
+            State::Expired
+        );
         let mut r = rec("hitl-2", 200);
         r.state = State::Consumed;
         st.create(&r).await.unwrap();
-        assert_eq!(st.get("hitl-2", 999).await.unwrap().unwrap().state, State::Consumed);
+        assert_eq!(
+            st.get("hitl-2", 999).await.unwrap().unwrap().state,
+            State::Consumed
+        );
     }
 
     #[tokio::test]
@@ -263,7 +281,10 @@ mod tests {
             Updated::Unchanged(r) => assert_eq!(r.state, State::Approved),
             _ => panic!("expected unchanged"),
         }
-        assert!(matches!(st.update("zzz", 150, |_| Write::Save).await.unwrap(), Updated::NotFound));
+        assert!(matches!(
+            st.update("zzz", 150, |_| Write::Save).await.unwrap(),
+            Updated::NotFound
+        ));
     }
 
     #[tokio::test]
@@ -281,8 +302,14 @@ mod tests {
                 Write::Skip
             }
         };
-        assert!(matches!(st.update("hitl-1", 150, consume).await.unwrap(), Updated::Saved(_)));
-        assert!(matches!(st.update("hitl-1", 150, consume).await.unwrap(), Updated::Unchanged(_)));
+        assert!(matches!(
+            st.update("hitl-1", 150, consume).await.unwrap(),
+            Updated::Saved(_)
+        ));
+        assert!(matches!(
+            st.update("hitl-1", 150, consume).await.unwrap(),
+            Updated::Unchanged(_)
+        ));
     }
 
     #[tokio::test]
@@ -308,8 +335,17 @@ mod tests {
     async fn storage_failures_surface_as_unavailable() {
         let s = FailingStorage;
         let st = HitlStore::new(&s);
-        assert!(matches!(st.create(&rec("a", 1)).await, Err(StoreError::Unavailable(_))));
-        assert!(matches!(st.get("a", 1).await, Err(StoreError::Unavailable(_))));
-        assert!(matches!(st.update("a", 1, |_| Write::Save).await, Err(StoreError::Unavailable(_))));
+        assert!(matches!(
+            st.create(&rec("a", 1)).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            st.get("a", 1).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            st.update("a", 1, |_| Write::Save).await,
+            Err(StoreError::Unavailable(_))
+        ));
     }
 }

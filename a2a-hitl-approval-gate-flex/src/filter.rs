@@ -27,7 +27,10 @@ async fn post_json(
     body: &[u8],
     timeout_ms: u64,
 ) -> Result<(u32, Vec<u8>), String> {
-    let hdrs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let hdrs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let resp = http
         .request(service)
         .path(path)
@@ -78,7 +81,16 @@ async fn audit(http: &HttpClient, config: &Config, settings: &Settings, a: Audit
         reasons: a.reasons,
         approver: a.approver,
     });
-    if let Err(e) = post_json(http, sink, &settings.audit_path, &json_headers(), &body, settings.audit_timeout_ms).await {
+    if let Err(e) = post_json(
+        http,
+        sink,
+        &settings.audit_path,
+        &json_headers(),
+        &body,
+        settings.audit_timeout_ms,
+    )
+    .await
+    {
         logger::warn!("[a2a-hitl] audit sink call failed: {}", e);
     }
 }
@@ -148,12 +160,17 @@ pub async fn request_filter<S: DataStorage>(
         if method != "POST" {
             return Flow::Break(json_ok(405, &json!({"error": "method not allowed"})));
         }
-        let resp = handle_callback(&hitl, &http, config, settings, id, authorization.as_deref()).await;
+        let resp =
+            handle_callback(&hitl, &http, config, settings, id, authorization.as_deref()).await;
         return Flow::Break(resp);
     }
 
     // 2. Classify.
-    let body = if state.contains_body() { state.handler().body() } else { Vec::new() };
+    let body = if state.contains_body() {
+        state.handler().body()
+    } else {
+        Vec::new()
+    };
     let classified = a2a::classify(&method, &path, &content_type, &body);
     let (wire, op, params, task_id) = match classified {
         Classified::Pass => return Flow::Continue(()),
@@ -177,27 +194,43 @@ pub async fn request_filter<S: DataStorage>(
                 "A2A message sending over gRPC is not supported by the HITL gate",
             ));
         }
-        Classified::A2a { wire, op, params, task_id } => (wire, op, params, task_id),
+        Classified::A2a {
+            wire,
+            op,
+            params,
+            task_id,
+        } => (wire, op, params, task_id),
     };
     let now = now_unix_secs();
 
     // 3. Task operations addressed to a gate task are answered locally.
     if !op.is_send() {
         return match task_id {
-            Some(id) if a2a::is_gate_id(&id) => {
-                Flow::Break(handle_gate_task_op(&hitl, &http, config, settings, &wire, op, &id, &principal, now).await)
-            }
+            Some(id) if a2a::is_gate_id(&id) => Flow::Break(
+                handle_gate_task_op(
+                    &hitl, &http, config, settings, &wire, op, &id, &principal, now,
+                )
+                .await,
+            ),
             _ => Flow::Continue(()),
         };
     }
 
     if body.len() > settings.max_request_bytes {
-        return Flow::Break(a2a::error_response(&wire, Fail::TooLarge, "request body exceeds maxRequestBytes"));
+        return Flow::Break(a2a::error_response(
+            &wire,
+            Fail::TooLarge,
+            "request body exceeds maxRequestBytes",
+        ));
     }
 
     // 4. Continuation of a gate task.
     if let Some(id) = a2a::message_task_id(&params).filter(|id| a2a::is_gate_id(id)) {
-        return match handle_continuation(&hitl, &http, config, settings, &wire, op, &id, &route, &principal, now).await {
+        return match handle_continuation(
+            &hitl, &http, config, settings, &wire, op, &id, &route, &principal, now,
+        )
+        .await
+        {
             Continuation::Respond(resp) => Flow::Break(resp),
             Continuation::Forward(stored) => {
                 let new_body = prepare_forward_body(&wire, &stored);
@@ -215,7 +248,19 @@ pub async fn request_filter<S: DataStorage>(
     }
 
     // 5. New request: evaluate.
-    let verdict = evaluate(&http, config, settings, &wire, op, &params, &body, &principal).await;
+    let verdict = evaluate(
+        &http,
+        config,
+        settings,
+        &wire,
+        &Subject {
+            op,
+            params: &params,
+            body: &body,
+            principal: &principal,
+        },
+    )
+    .await;
     match verdict.severity {
         Severity::Allow => {
             audit(
@@ -255,11 +300,19 @@ pub async fn request_filter<S: DataStorage>(
             .await;
             // The rule names and judge reasons are kept for the audit event above and the approver;
             // the caller learns only that the request was refused (no policy catalogue, no judge state).
-            Flow::Break(a2a::error_response(&wire, Fail::Blocked, "blocked by policy"))
+            Flow::Break(a2a::error_response(
+                &wire,
+                Fail::Blocked,
+                "blocked by policy",
+            ))
         }
-        Severity::Escalate => {
-            Flow::Break(escalate(&hitl, &http, config, settings, &wire, op, &params, &body, &route, &principal, now, &verdict).await)
-        }
+        Severity::Escalate => Flow::Break(
+            escalate(
+                &hitl, &http, config, settings, &wire, op, &params, &body, &route, &principal, now,
+                &verdict,
+            )
+            .await,
+        ),
     }
 }
 
@@ -303,17 +356,32 @@ impl Verdict {
     }
 }
 
+/// The request being assessed: operation, parsed params, raw body and the calling principal.
+struct Subject<'a> {
+    op: Op,
+    params: &'a Value,
+    body: &'a [u8],
+    principal: &'a str,
+}
+
 async fn evaluate(
     http: &HttpClient,
     config: &Config,
     settings: &Settings,
     wire: &Wire,
-    op: Op,
-    params: &Value,
-    body: &[u8],
-    principal: &str,
+    subject: &Subject<'_>,
 ) -> Verdict {
-    let mut verdict = Verdict { severity: Severity::Allow, matched: Vec::new(), judge_reasons: Vec::new() };
+    let Subject {
+        op,
+        params,
+        body,
+        principal,
+    } = *subject;
+    let mut verdict = Verdict {
+        severity: Severity::Allow,
+        matched: Vec::new(),
+        judge_reasons: Vec::new(),
+    };
 
     if matches!(settings.mode, Mode::Rules | Mode::Both) {
         let (sev, matched) = rules::evaluate(&settings.rules, params);
@@ -326,7 +394,11 @@ async fn evaluate(
 
     if matches!(settings.mode, Mode::LlmJudge | Mode::Both) {
         if let (Some(js), Some(jc)) = (settings.judge.as_ref(), config.judge.as_ref()) {
-            let input = select_input(jc.prompt.as_ref().and_then(|p| p.input_selector.as_ref()), body, params);
+            let input = select_input(
+                jc.prompt.as_ref().and_then(|p| p.input_selector.as_ref()),
+                body,
+                params,
+            );
             let ctx = PromptCtx {
                 method: op.name().to_string(),
                 transport: wire.label().to_string(),
@@ -359,7 +431,10 @@ fn select_input(script: Option<&pdk::script::Script>, body: &[u8], params: &Valu
             Ok(json) => json,
         },
         Err(e) => {
-            logger::warn!("[a2a-hitl] judge inputSelector failed ({:?}); using request params", e);
+            logger::warn!(
+                "[a2a-hitl] judge inputSelector failed ({:?}); using request params",
+                e
+            );
             params.clone()
         }
     }
@@ -384,7 +459,16 @@ async fn run_judge(
     // escalated, whatever the judge answers (a judge "block" on the prefix still blocks).
     let truncated = judge::input_exceeds_limit(js, input);
     let req = judge::build_request(js, ctx, input);
-    let (sev, mut reasons) = match post_json(http, service, &req.path, &req.headers, &req.body, js.timeout_ms).await {
+    let (sev, mut reasons) = match post_json(
+        http,
+        service,
+        &req.path,
+        &req.headers,
+        &req.body,
+        js.timeout_ms,
+    )
+    .await
+    {
         Err(e) => fail(e),
         Ok((status, body)) => match judge::parse_response(js, status, &body) {
             Ok(v) => (v.severity, v.reasons),
@@ -485,7 +569,11 @@ async fn escalate<S: DataStorage>(
                 Write::Save
             })
             .await;
-        return a2a::error_response(wire, Fail::ChannelUnavailable, "could not reach the approval channel");
+        return a2a::error_response(
+            wire,
+            Fail::ChannelUnavailable,
+            "could not reach the approval channel",
+        );
     }
 
     audit(
@@ -558,13 +646,21 @@ async fn handle_continuation<S: DataStorage>(
     let (rec, consumed) = match outcome {
         Err(e) => return Continuation::Respond(store_fail(wire, &e)),
         Ok(Updated::NotFound) => {
-            return Continuation::Respond(a2a::error_response(wire, Fail::TaskNotFound, "task not found"))
+            return Continuation::Respond(a2a::error_response(
+                wire,
+                Fail::TaskNotFound,
+                "task not found",
+            ))
         }
         Ok(Updated::Saved(r)) => (r, true),
         Ok(Updated::Unchanged(r)) => (r, false),
     };
     if rec.principal != principal {
-        return Continuation::Respond(a2a::error_response(wire, Fail::TaskNotFound, "task not found"));
+        return Continuation::Respond(a2a::error_response(
+            wire,
+            Fail::TaskNotFound,
+            "task not found",
+        ));
     }
     if rec.op != op.name() || rec.rpc != matches!(wire, Wire::Rpc(_)) {
         return Continuation::Respond(a2a::error_response(
@@ -587,7 +683,11 @@ async fn handle_continuation<S: DataStorage>(
             config,
             settings,
             Audit {
-                event: if rec.approver == "timeout-allow" { "forwarded_on_timeout" } else { "forwarded" },
+                event: if rec.approver == "timeout-allow" {
+                    "forwarded_on_timeout"
+                } else {
+                    "forwarded"
+                },
                 approval_id: Some(id),
                 method: &method,
                 transport: wire.label(),
@@ -606,9 +706,15 @@ async fn handle_continuation<S: DataStorage>(
             a2a::error_response(wire, Fail::ApprovalRejected, "approval was not granted")
         }
         State::Expired => a2a::error_response(wire, Fail::ApprovalTimedOut, "approval timed out"),
-        State::Consumed => a2a::error_response(wire, Fail::ApprovalConsumed, "approval was already used"),
+        State::Consumed => {
+            a2a::error_response(wire, Fail::ApprovalConsumed, "approval was already used")
+        }
         // Approved is consumed above; seeing it here would mean a lost CAS race that re-read as Approved.
-        State::Approved => a2a::error_response(wire, Fail::StoreUnavailable, "approval state changed; retry"),
+        State::Approved => a2a::error_response(
+            wire,
+            Fail::StoreUnavailable,
+            "approval state changed; retry",
+        ),
     })
 }
 
@@ -636,7 +742,11 @@ async fn handle_gate_task_op<S: DataStorage>(
     };
     match op {
         Op::GetTask => a2a::task_response(wire, op, gate_task(&rec)),
-        Op::Subscribe => a2a::error_response(wire, Fail::Unsupported, "gate tasks cannot be subscribed to; poll GetTask"),
+        Op::Subscribe => a2a::error_response(
+            wire,
+            Fail::Unsupported,
+            "gate tasks cannot be subscribed to; poll GetTask",
+        ),
         Op::CancelTask => {
             let out = hitl
                 .update(id, now, |r| {
@@ -652,7 +762,9 @@ async fn handle_gate_task_op<S: DataStorage>(
                 .await;
             match out {
                 Err(e) => store_fail(wire, &e),
-                Ok(Updated::NotFound) => a2a::error_response(wire, Fail::TaskNotFound, "task not found"),
+                Ok(Updated::NotFound) => {
+                    a2a::error_response(wire, Fail::TaskNotFound, "task not found")
+                }
                 Ok(Updated::Saved(r)) => {
                     audit(
                         http,
@@ -672,10 +784,14 @@ async fn handle_gate_task_op<S: DataStorage>(
                     .await;
                     a2a::task_response(wire, op, gate_task(&r))
                 }
-                Ok(Updated::Unchanged(r)) if r.state == State::Canceled => a2a::task_response(wire, op, gate_task(&r)),
-                Ok(Updated::Unchanged(_)) => {
-                    a2a::error_response(wire, Fail::NotCancellable, "task is already in a terminal state")
+                Ok(Updated::Unchanged(r)) if r.state == State::Canceled => {
+                    a2a::task_response(wire, op, gate_task(&r))
                 }
+                Ok(Updated::Unchanged(_)) => a2a::error_response(
+                    wire,
+                    Fail::NotCancellable,
+                    "task is already in a terminal state",
+                ),
             }
         }
         // Send operations never reach here.
@@ -698,13 +814,15 @@ async fn handle_callback<S: DataStorage>(
     authorization: Option<&str>,
 ) -> Response {
     let now = now_unix_secs();
-    let verified = match approval::verify_callback(&settings.approval.callback_secret, authorization, id, now) {
-        Ok(v) => v,
-        Err(e) => {
-            logger::warn!("[a2a-hitl] callback rejected: {}", e);
-            return callback_reply(401, None, "invalid or missing callback token");
-        }
-    };
+    let verified =
+        match approval::verify_callback(&settings.approval.callback_secret, authorization, id, now)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                logger::warn!("[a2a-hitl] callback rejected: {}", e);
+                return callback_reply(401, None, "invalid or missing callback token");
+            }
+        };
     let want = match verified.decision {
         Decision::Approve => State::Approved,
         Decision::Reject => State::Rejected,
@@ -736,7 +854,11 @@ async fn handle_callback<S: DataStorage>(
                 config,
                 settings,
                 Audit {
-                    event: if want == State::Approved { "approved" } else { "rejected" },
+                    event: if want == State::Approved {
+                        "approved"
+                    } else {
+                        "rejected"
+                    },
                     approval_id: Some(id),
                     method: &r.op,
                     transport: if r.rpc { "jsonrpc" } else { "http+json" },
@@ -749,8 +871,16 @@ async fn handle_callback<S: DataStorage>(
             .await;
             callback_reply(200, Some(r.state.label()), "decision recorded")
         }
-        Ok(Updated::Unchanged(r)) if r.state == want => callback_reply(200, Some(r.state.label()), "decision already recorded"),
-        Ok(Updated::Unchanged(r)) if r.state == State::Expired => callback_reply(410, Some(r.state.label()), "approval expired"),
-        Ok(Updated::Unchanged(r)) => callback_reply(409, Some(r.state.label()), "approval already decided differently"),
+        Ok(Updated::Unchanged(r)) if r.state == want => {
+            callback_reply(200, Some(r.state.label()), "decision already recorded")
+        }
+        Ok(Updated::Unchanged(r)) if r.state == State::Expired => {
+            callback_reply(410, Some(r.state.label()), "approval expired")
+        }
+        Ok(Updated::Unchanged(r)) => callback_reply(
+            409,
+            Some(r.state.label()),
+            "approval already decided differently",
+        ),
     }
 }

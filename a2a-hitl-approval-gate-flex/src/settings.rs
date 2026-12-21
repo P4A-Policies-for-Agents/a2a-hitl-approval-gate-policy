@@ -99,14 +99,18 @@ impl Settings {
         if ac.service.is_none() {
             return Err("approvalChannel.service is required".into());
         }
-        if ac.callback_secret.as_bytes().len() < MIN_CALLBACK_SECRET_BYTES {
+        if ac.callback_secret.len() < MIN_CALLBACK_SECRET_BYTES {
             return Err(format!(
                 "approvalChannel.callbackSecret must be at least {} bytes",
                 MIN_CALLBACK_SECRET_BYTES
             ));
         }
-        let callback_path =
-            norm_path(ac.callback_path.as_deref().unwrap_or(""), "/a2a-hitl/decision").trim_end_matches('/').to_string();
+        let callback_path = norm_path(
+            ac.callback_path.as_deref().unwrap_or(""),
+            "/a2a-hitl/decision",
+        )
+        .trim_end_matches('/')
+        .to_string();
         if callback_path.is_empty() {
             // "/" would make every request path a callback; refuse rather than shadow the API.
             return Err("approvalChannel.callbackPath must name a sub-path, not '/'".into());
@@ -127,20 +131,31 @@ impl Settings {
         };
 
         let storage = match &c.storage {
-            None => StorageSettings { remote: true, name: "a2a-hitl".into(), encrypt: false },
+            None => StorageSettings {
+                remote: true,
+                name: "a2a-hitl".into(),
+                encrypt: false,
+            },
             Some(s) => StorageSettings {
                 remote: match s.mode.as_deref().unwrap_or("remote") {
                     "remote" => true,
                     "local" => false,
                     other => return Err(format!("unknown storage.mode '{}'", other)),
                 },
-                name: s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "a2a-hitl".into()),
+                name: s
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| "a2a-hitl".into()),
                 encrypt: s.encrypt_stored_body.unwrap_or(false),
             },
         };
 
         let (audit_path, audit_timeout_ms) = match &c.audit_sink {
-            Some(a) => (norm_path(a.path.as_deref().unwrap_or("/"), "/"), positive(a.timeout_ms, 2000, 1)),
+            Some(a) => (
+                norm_path(a.path.as_deref().unwrap_or("/"), "/"),
+                positive(a.timeout_ms, 2000, 1),
+            ),
             None => ("/".to_string(), 2000),
         };
 
@@ -190,7 +205,10 @@ impl Settings {
                     // Gemini Decisions keys answers by question id: [A-Za-z0-9_-]+, up to 64 chars.
                     if provider == Provider::GeminiDecisions
                         && (q.name.len() > 64
-                            || !q.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                            || !q
+                                .name
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                     {
                         return Err(format!(
                             "question '{}': gemini-decisions names must match [A-Za-z0-9_-]+ (max 64 chars)",
@@ -199,11 +217,17 @@ impl Settings {
                     }
                     let escalate_at = q.escalate_at.unwrap_or(0.5);
                     if !(0.0..=1.0).contains(&escalate_at) {
-                        return Err(format!("question '{}': escalateAt must be within 0..1", q.name));
+                        return Err(format!(
+                            "question '{}': escalateAt must be within 0..1",
+                            q.name
+                        ));
                     }
                     if let Some(b) = q.block_at {
                         if !(0.0..=1.0).contains(&b) || b < escalate_at {
-                            return Err(format!("question '{}': blockAt must be within escalateAt..1", q.name));
+                            return Err(format!(
+                                "question '{}': blockAt must be within escalateAt..1",
+                                q.name
+                            ));
                         }
                     }
                     out.push(Question {
@@ -219,15 +243,23 @@ impl Settings {
         };
 
         let prompt = j.prompt.as_ref();
-        let prefix = prompt.and_then(|p| p.prefix.clone()).unwrap_or_else(|| judge::DEFAULT_PREFIX.to_string());
+        let prefix = prompt
+            .and_then(|p| p.prefix.clone())
+            .unwrap_or_else(|| judge::DEFAULT_PREFIX.to_string());
         let default_instr = if provider.is_decisions() {
             judge::DEFAULT_DECISIONS_INSTRUCTIONS
         } else {
             judge::DEFAULT_CHAT_INSTRUCTIONS
         };
-        let instructions = prompt.and_then(|p| p.instructions.clone()).unwrap_or_else(|| default_instr.to_string());
+        let instructions = prompt
+            .and_then(|p| p.instructions.clone())
+            .unwrap_or_else(|| default_instr.to_string());
         let suffix = prompt.and_then(|p| p.suffix.clone()).unwrap_or_default();
-        for (label, t) in [("prefix", &prefix), ("instructions", &instructions), ("suffix", &suffix)] {
+        for (label, t) in [
+            ("prefix", &prefix),
+            ("instructions", &instructions),
+            ("suffix", &suffix),
+        ] {
             judge::validate_template(t).map_err(|e| format!("judge.prompt.{}: {}", label, e))?;
         }
 

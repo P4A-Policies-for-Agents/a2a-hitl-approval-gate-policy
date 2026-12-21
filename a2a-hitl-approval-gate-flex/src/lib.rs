@@ -17,9 +17,9 @@ mod store;
 mod time;
 
 #[cfg(test)]
-mod testutil;
-#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod testutil;
 
 use anyhow::{anyhow, Result};
 use pdk::data_storage::{DataStorage, DataStorageBuilder};
@@ -38,7 +38,9 @@ async fn run<S: DataStorage>(
     settings: &Settings,
     storage: S,
 ) -> Result<()> {
-    let filter = on_request(|rs, http_client| filter::request_filter(rs, http_client, config, settings, &storage));
+    let filter = on_request(|rs, http_client| {
+        filter::request_filter(rs, http_client, config, settings, &storage)
+    });
     launcher.launch(filter).await?;
     Ok(())
 }
@@ -50,11 +52,13 @@ async fn configure(
     store_builder: DataStorageBuilder,
 ) -> Result<()> {
     // Never echo the raw bytes: they carry the callback secret and judge API key.
-    let config: Config =
-        serde_json::from_slice(&bytes).map_err(|e| anyhow!("Failed to parse policy configuration: {}", e))?;
-    let settings = Settings::from_config(&config).map_err(|e| anyhow!("Invalid policy configuration: {}", e))?;
+    let config: Config = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("Failed to parse policy configuration: {}", e))?;
+    let settings = Settings::from_config(&config)
+        .map_err(|e| anyhow!("Invalid policy configuration: {}", e))?;
 
-    let ttl_millis = ((settings.approval.ttl_secs + RETENTION_SECS).saturating_mul(1000)).min(u32::MAX as u64) as u32;
+    let ttl_millis = ((settings.approval.ttl_secs + RETENTION_SECS).saturating_mul(1000))
+        .min(u32::MAX as u64) as u32;
     if settings.storage.remote {
         let remote = store_builder
             .remote(settings.storage.name.clone(), ttl_millis)

@@ -73,7 +73,7 @@ A streaming send that escalates returns a single SSE event carrying the gate Tas
 
 `POST {callbackPath}/{approvalId}` with `Authorization: Bearer <JWT>`:
 
-- HS256, secret = `approvalChannel.callbackSecret` (at least 32 bytes).
+- HS256, secret = `approvalChannel.callbackSecret` (at least 32 bytes). The policy verifies the signature itself (HMAC-SHA256, constant-time compare) and accepts only `alg: HS256`; `none`, other algorithms and tokens with extra segments are refused. The PDK `jwt` feature is deliberately not enabled, which keeps the RSA and `chrono` crates out of the build.
 - Claims: `sub` = approvalId, `decision` = `approve` | `reject`, `exp` mandatory, `approver` optional.
 
 | Status | Meaning |

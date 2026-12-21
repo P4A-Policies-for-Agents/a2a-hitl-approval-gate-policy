@@ -206,13 +206,18 @@ pub fn classify(http_method: &str, path: &str, content_type: &str, body: &[u8]) 
 
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let last = segs.last().copied().unwrap_or("");
-    let prev = if segs.len() >= 2 { segs[segs.len() - 2] } else { "" };
+    let prev = if segs.len() >= 2 {
+        segs[segs.len() - 2]
+    } else {
+        ""
+    };
 
     // gRPC (and Connect / gRPC-Web, which share the `/<service>/<method>` path shape) for the
     // A2A service. Matched on the spec's service name (`service A2AService`, in any proto
     // package) and the message-sending methods, whatever the content type, so a plain-JSON
     // Connect unary call cannot slip past the gate. Other services are not A2A traffic.
-    if prev.ends_with(A2A_GRPC_SERVICE) && (last == "SendMessage" || last == "SendStreamingMessage") {
+    if prev.ends_with(A2A_GRPC_SERVICE) && (last == "SendMessage" || last == "SendStreamingMessage")
+    {
         return Classified::GrpcSend;
     }
     if ct.starts_with("application/grpc") {
@@ -254,7 +259,12 @@ pub fn classify(http_method: &str, path: &str, content_type: &str, body: &[u8]) 
                             } else {
                                 params.get("id").and_then(|v| v.as_str()).map(String::from)
                             };
-                            return Classified::A2a { wire: Wire::Rpc(id), op, params, task_id };
+                            return Classified::A2a {
+                                wire: Wire::Rpc(id),
+                                op,
+                                params,
+                                task_id,
+                            };
                         }
                         if LEGACY_METHODS.contains(&m.as_str()) {
                             return Classified::Legacy(Wire::Rpc(id));
@@ -287,7 +297,12 @@ fn http_op(op: Op, body: &[u8], task_id: Option<String>) -> Classified {
             _ => return Classified::Malformed(Wire::Http),
         }
     };
-    Classified::A2a { wire: Wire::Http, op, params, task_id }
+    Classified::A2a {
+        wire: Wire::Http,
+        op,
+        params,
+        task_id,
+    }
 }
 
 /// `message.taskId` of a send operation's params (the continuation reference), if any.
@@ -353,9 +368,12 @@ impl Fail {
             Fail::InvalidRequest => (-32600, 400, "INVALID_REQUEST"),
             Fail::ParseError => (-32700, 400, "PARSE_ERROR"),
         };
-        FailInfo { rpc_code, http_status, reason }
+        FailInfo {
+            rpc_code,
+            http_status,
+            reason,
+        }
     }
-
 }
 
 fn error_info(reason: &str, detail: &str) -> Value {
@@ -369,7 +387,10 @@ fn error_info(reason: &str, detail: &str) -> Value {
 
 fn json_response(status: u16, body: &Value) -> Response {
     Response::new(status as u32)
-        .with_headers(vec![("content-type".to_string(), "application/json".to_string())])
+        .with_headers(vec![(
+            "content-type".to_string(),
+            "application/json".to_string(),
+        )])
         .with_body(serde_json::to_vec(body).unwrap_or_default())
 }
 
@@ -408,10 +429,16 @@ pub fn error_response(wire: &Wire, fail: Fail, detail: &str) -> Response {
 /// gRPC and gRPC-Web get a trailers-only `PERMISSION_DENIED`; anything else (Connect unary or
 /// streaming, or a plain-JSON Connect call) gets HTTP 403 with a Connect error body.
 pub fn send_denied_response(content_type: &str, detail: &str) -> Response {
-    if content_type.to_ascii_lowercase().starts_with("application/grpc") {
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("application/grpc")
+    {
         return grpc_denied_response(detail);
     }
-    json_response(403, &json!({ "code": "permission_denied", "message": detail }))
+    json_response(
+        403,
+        &json!({ "code": "permission_denied", "message": detail }),
+    )
 }
 
 /// gRPC trailers-only denial (`PERMISSION_DENIED`).
@@ -419,7 +446,10 @@ fn grpc_denied_response(detail: &str) -> Response {
     Response::new(200).with_headers(vec![
         ("content-type".to_string(), "application/grpc".to_string()),
         ("grpc-status".to_string(), "7".to_string()),
-        ("grpc-message".to_string(), detail.replace(['\r', '\n'], " ")),
+        (
+            "grpc-message".to_string(),
+            detail.replace(['\r', '\n'], " "),
+        ),
     ])
 }
 
@@ -453,7 +483,10 @@ pub fn task_response(wire: &Wire, op: Op, task: Value) -> Response {
         _ => task,
     };
     match wire {
-        Wire::Rpc(id) => json_response(200, &json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+        Wire::Rpc(id) => json_response(
+            200,
+            &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        ),
         Wire::Http => json_response(200, &result),
     }
 }
@@ -478,14 +511,20 @@ mod tests {
     use super::*;
 
     fn rpc(method: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":7,"method":method,"params":{"message":{"taskId":"t1"}}}))
-            .unwrap()
+        serde_json::to_vec(
+            &json!({"jsonrpc":"2.0","id":7,"method":method,"params":{"message":{"taskId":"t1"}}}),
+        )
+        .unwrap()
     }
 
     #[test]
     fn classifies_v1_jsonrpc() {
         match classify("POST", "/a2a", "application/json", &rpc("SendMessage")) {
-            Classified::A2a { wire: Wire::Rpc(id), op, .. } => {
+            Classified::A2a {
+                wire: Wire::Rpc(id),
+                op,
+                ..
+            } => {
                 assert_eq!(id, json!(7));
                 assert_eq!(op, Op::SendMessage);
             }
@@ -507,9 +546,18 @@ mod tests {
             classify("POST", "/mcp", "application/json", &rpc("tools/call")),
             Classified::Pass
         ));
-        assert!(matches!(classify("POST", "/x", "application/json", b"not json"), Classified::Pass));
-        assert!(matches!(classify("POST", "/x", "application/json", b"[1,2]"), Classified::Pass));
-        assert!(matches!(classify("POST", "/x", "text/plain", b"hello"), Classified::Pass));
+        assert!(matches!(
+            classify("POST", "/x", "application/json", b"not json"),
+            Classified::Pass
+        ));
+        assert!(matches!(
+            classify("POST", "/x", "application/json", b"[1,2]"),
+            Classified::Pass
+        ));
+        assert!(matches!(
+            classify("POST", "/x", "text/plain", b"hello"),
+            Classified::Pass
+        ));
     }
 
     #[test]
@@ -518,21 +566,38 @@ mod tests {
         // BOM is tolerated by lenient backends: strip it and classify normally.
         let mut bom = vec![0xEF, 0xBB, 0xBF];
         bom.extend_from_slice(ok);
-        assert!(matches!(classify("POST", "/", "application/json", &bom), Classified::A2a { .. }));
+        assert!(matches!(
+            classify("POST", "/", "application/json", &bom),
+            Classified::A2a { .. }
+        ));
         // NaN, trailing garbage, deep nesting: strict parser fails -> rejected, not passed.
         for bad in [
             &br#"{"jsonrpc":"2.0","id":NaN,"method":"SendMessage","params":{}}"#[..],
             &br#"{"jsonrpc":"2.0","method":"SendMessage","params":{}} trailing"#[..],
             &b"{\"a\": "[..],
         ] {
-            assert!(matches!(classify("POST", "/", "application/json", bad), Classified::Malformed(Wire::Rpc(_))));
+            assert!(matches!(
+                classify("POST", "/", "application/json", bad),
+                Classified::Malformed(Wire::Rpc(_))
+            ));
         }
         let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
-        let body = format!(r#"{{"jsonrpc":"2.0","method":"SendMessage","params":{}}}"#, deep);
-        assert!(matches!(classify("POST", "/", "text/plain", body.as_bytes()), Classified::Malformed(_)));
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"SendMessage","params":{}}}"#,
+            deep
+        );
+        assert!(matches!(
+            classify("POST", "/", "text/plain", body.as_bytes()),
+            Classified::Malformed(_)
+        ));
         // A JSON-RPC batch is not supported.
         assert!(matches!(
-            classify("POST", "/", "application/json", format!("[{}]", String::from_utf8_lossy(ok)).as_bytes()),
+            classify(
+                "POST",
+                "/",
+                "application/json",
+                format!("[{}]", String::from_utf8_lossy(ok)).as_bytes()
+            ),
             Classified::Malformed(_)
         ));
     }
@@ -542,15 +607,24 @@ mod tests {
         for path in ["/message:send", "/message:stream", "/t/message:send"] {
             for body in [&b""[..], b"nope", b"[1]", b"\"s\"", b"{\"a\":NaN}"] {
                 assert!(
-                    matches!(classify("POST", path, "application/json", body), Classified::Malformed(Wire::Http)),
+                    matches!(
+                        classify("POST", path, "application/json", body),
+                        Classified::Malformed(Wire::Http)
+                    ),
                     "{path} {:?}",
                     String::from_utf8_lossy(body)
                 );
             }
         }
         // Task operations may legitimately have no body.
-        assert!(matches!(classify("POST", "/tasks/t1:cancel", "", b""), Classified::A2a { .. }));
-        assert!(matches!(classify("POST", "/tasks/t1:cancel", "application/json", b"{x"), Classified::Malformed(_)));
+        assert!(matches!(
+            classify("POST", "/tasks/t1:cancel", "", b""),
+            Classified::A2a { .. }
+        ));
+        assert!(matches!(
+            classify("POST", "/tasks/t1:cancel", "application/json", b"{x"),
+            Classified::Malformed(_)
+        ));
     }
 
     #[test]
@@ -566,16 +640,36 @@ mod tests {
             "/x/%2e%2e/message:send?q=1",
         ] {
             assert!(
-                matches!(classify("POST", path, "application/json", b"{}"), Classified::A2a { op: Op::SendMessage, .. }),
+                matches!(
+                    classify("POST", path, "application/json", b"{}"),
+                    Classified::A2a {
+                        op: Op::SendMessage,
+                        ..
+                    }
+                ),
                 "{path}"
             );
         }
-        match classify("POST", "/tasks/hitl-ab%63:cancel", "application/json", b"{}") {
-            Classified::A2a { op: Op::CancelTask, task_id, .. } => assert_eq!(task_id.as_deref(), Some("hitl-abc")),
+        match classify(
+            "POST",
+            "/tasks/hitl-ab%63:cancel",
+            "application/json",
+            b"{}",
+        ) {
+            Classified::A2a {
+                op: Op::CancelTask,
+                task_id,
+                ..
+            } => assert_eq!(task_id.as_deref(), Some("hitl-abc")),
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            classify("POST", "/lf.a2a.v1.A2AService/Send%4Dessage", "application/grpc", b""),
+            classify(
+                "POST",
+                "/lf.a2a.v1.A2AService/Send%4Dessage",
+                "application/grpc",
+                b""
+            ),
             Classified::GrpcSend
         ));
         // Bad escapes and invalid UTF-8 never panic.
@@ -596,17 +690,32 @@ mod tests {
     fn classifies_http_routes_with_tenant_prefix() {
         assert!(matches!(
             classify("POST", "/acme/message:send?x=1", "application/json", b"{}"),
-            Classified::A2a { op: Op::SendMessage, wire: Wire::Http, .. }
+            Classified::A2a {
+                op: Op::SendMessage,
+                wire: Wire::Http,
+                ..
+            }
         ));
         match classify("GET", "/tasks/hitl-abc", "", b"") {
-            Classified::A2a { op: Op::GetTask, task_id: Some(id), .. } => assert_eq!(id, "hitl-abc"),
+            Classified::A2a {
+                op: Op::GetTask,
+                task_id: Some(id),
+                ..
+            } => assert_eq!(id, "hitl-abc"),
             other => panic!("unexpected {:?}", other),
         }
         match classify("POST", "/v1/tasks/hitl-abc:cancel", "application/json", b"") {
-            Classified::A2a { op: Op::CancelTask, task_id: Some(id), .. } => assert_eq!(id, "hitl-abc"),
+            Classified::A2a {
+                op: Op::CancelTask,
+                task_id: Some(id),
+                ..
+            } => assert_eq!(id, "hitl-abc"),
             other => panic!("unexpected {:?}", other),
         }
-        assert!(matches!(classify("GET", "/tasks", "", b""), Classified::Pass));
+        assert!(matches!(
+            classify("GET", "/tasks", "", b""),
+            Classified::Pass
+        ));
         assert!(matches!(
             classify("GET", "/tasks/t1/pushNotificationConfigs/c1", "", b""),
             Classified::Pass
@@ -617,25 +726,52 @@ mod tests {
     fn grpc_send_is_denied_others_pass() {
         // A2A service sends are denied in every framing: gRPC, Connect (unary and streaming, JSON or proto).
         for (path, ct) in [
-            ("/lf.a2a.v1.A2AService/SendMessage", "application/grpc+proto"),
+            (
+                "/lf.a2a.v1.A2AService/SendMessage",
+                "application/grpc+proto",
+            ),
             ("/lf.a2a.v1.A2AService/SendMessage", "application/json"),
-            ("/lf.a2a.v1.A2AService/SendMessage", "application/connect+json"),
-            ("/lf.a2a.v1.A2AService/SendStreamingMessage", "application/connect+proto"),
+            (
+                "/lf.a2a.v1.A2AService/SendMessage",
+                "application/connect+json",
+            ),
+            (
+                "/lf.a2a.v1.A2AService/SendStreamingMessage",
+                "application/connect+proto",
+            ),
             ("/a2a.v1.A2AService/SendMessage", "application/grpc-web"),
         ] {
-            assert!(matches!(classify("POST", path, ct, b"{}"), Classified::GrpcSend), "{path} {ct}");
+            assert!(
+                matches!(classify("POST", path, ct, b"{}"), Classified::GrpcSend),
+                "{path} {ct}"
+            );
         }
         // Other methods on the A2A service, and a same-named method on another service, are not gated.
         assert!(matches!(
-            classify("POST", "/lf.a2a.v1.A2AService/GetTask", "application/grpc", b""),
+            classify(
+                "POST",
+                "/lf.a2a.v1.A2AService/GetTask",
+                "application/grpc",
+                b""
+            ),
             Classified::Pass
         ));
         assert!(matches!(
-            classify("POST", "/acme.chat.v1.Chat/SendMessage", "application/grpc", b""),
+            classify(
+                "POST",
+                "/acme.chat.v1.Chat/SendMessage",
+                "application/grpc",
+                b""
+            ),
             Classified::Pass
         ));
         assert!(matches!(
-            classify("POST", "/acme.chat.v1.Chat/SendMessage", "application/json", b"{}"),
+            classify(
+                "POST",
+                "/acme.chat.v1.Chat/SendMessage",
+                "application/json",
+                b"{}"
+            ),
             Classified::Pass
         ));
     }
@@ -651,7 +787,13 @@ mod tests {
     #[test]
     fn send_denied_response_follows_the_callers_framing() {
         // gRPC trailers-only (HTTP 200, grpc-status in headers); Connect errors are HTTP 403.
-        assert_eq!(send_denied_response("application/grpc+proto", "no").status_code(), 200);
-        assert_eq!(send_denied_response("application/connect+json", "no").status_code(), 403);
+        assert_eq!(
+            send_denied_response("application/grpc+proto", "no").status_code(),
+            200
+        );
+        assert_eq!(
+            send_denied_response("application/connect+json", "no").status_code(),
+            403
+        );
     }
 }

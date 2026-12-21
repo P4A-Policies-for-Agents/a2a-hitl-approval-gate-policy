@@ -15,13 +15,14 @@ implementation_asset_id = "a2a-hitl-approval-gate-flex"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pdk = { version = "1.11.0", features = ["experimental", "enable_stop_iteration"] }
+pdk = { version = "1.11.0", default-features = false, features = ["experimental", "enable_stop_iteration"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 anyhow = "1.0"
 regex = "1.11"
 uuid = { version = "1.0", features = ["v4"] }
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+hmac = "0.12"
+base64 = "0.22"
 sha2 = "0.10"
 
 [dev-dependencies]

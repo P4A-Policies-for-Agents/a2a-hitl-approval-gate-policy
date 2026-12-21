@@ -48,7 +48,9 @@ fn parse_path(path: &str) -> Result<Vec<Seg>, String> {
             if !rest.starts_with('[') {
                 return Err(format!("malformed path '{}'", path));
             }
-            let close = rest.find(']').ok_or_else(|| format!("unclosed '[' in '{}'", path))?;
+            let close = rest
+                .find(']')
+                .ok_or_else(|| format!("unclosed '[' in '{}'", path))?;
             let inner = &rest[1..close];
             if inner == "*" {
                 out.push(Seg::Wildcard);
@@ -105,11 +107,16 @@ pub fn compile(rules: &[Rules0Config]) -> Result<Vec<CompiledRule>, String> {
     rules
         .iter()
         .map(|r| {
-            let verdict = parse_severity(&r.verdict).map_err(|e| format!("rule '{}': {}", r.name, e))?;
+            let verdict =
+                parse_severity(&r.verdict).map_err(|e| format!("rule '{}': {}", r.name, e))?;
             if verdict == Severity::Allow {
-                return Err(format!("rule '{}': verdict must be escalate or block", r.name));
+                return Err(format!(
+                    "rule '{}': verdict must be escalate or block",
+                    r.name
+                ));
             }
-            let segs = parse_path(r.path.as_deref().unwrap_or("")).map_err(|e| format!("rule '{}': {}", r.name, e))?;
+            let segs = parse_path(r.path.as_deref().unwrap_or(""))
+                .map_err(|e| format!("rule '{}': {}", r.name, e))?;
             let pattern = match r.pattern.as_deref().filter(|p| !p.is_empty()) {
                 Some(p) => Some(
                     RegexBuilder::new(p)
@@ -119,7 +126,12 @@ pub fn compile(rules: &[Rules0Config]) -> Result<Vec<CompiledRule>, String> {
                 ),
                 None => None,
             };
-            Ok(CompiledRule { name: r.name.clone(), segs, pattern, verdict })
+            Ok(CompiledRule {
+                name: r.name.clone(),
+                segs,
+                pattern,
+                verdict,
+            })
         })
         .collect()
 }
@@ -172,7 +184,13 @@ mod tests {
 
     #[test]
     fn wildcard_and_pattern() {
-        let rules = compile(&[rule("rm", "message.parts[*].text", Some("(?i)rm -rf|drop table"), "block")]).unwrap();
+        let rules = compile(&[rule(
+            "rm",
+            "message.parts[*].text",
+            Some("(?i)rm -rf|drop table"),
+            "block",
+        )])
+        .unwrap();
         let req = json!({"message":{"parts":[{"text":"hi"},{"text":"please DROP TABLE users"}]}});
         let (sev, names) = evaluate(&rules, &req);
         assert_eq!(sev, Severity::Block);
@@ -188,14 +206,20 @@ mod tests {
             rule("whole", "", Some("secret"), "escalate"),
         ])
         .unwrap();
-        assert_eq!(evaluate(&rules, &json!({"metadata":{"dangerous":false}})).1, vec!["has-meta"]);
+        assert_eq!(
+            evaluate(&rules, &json!({"metadata":{"dangerous":false}})).1,
+            vec!["has-meta"]
+        );
         assert_eq!(evaluate(&rules, &json!({"a":"my secret"})).1, vec!["whole"]);
     }
 
     #[test]
     fn index_paths_and_errors() {
         let rules = compile(&[rule("first", "a[0].b", Some("^x$"), "escalate")]).unwrap();
-        assert_eq!(evaluate(&rules, &json!({"a":[{"b":"x"}]})).0, Severity::Escalate);
+        assert_eq!(
+            evaluate(&rules, &json!({"a":[{"b":"x"}]})).0,
+            Severity::Escalate
+        );
         assert_eq!(evaluate(&rules, &json!({"a":[]})).0, Severity::Allow);
         assert!(compile(&[rule("bad", "a[", None, "block")]).is_err());
         assert!(compile(&[rule("bad", "a", Some("("), "block")]).is_err());

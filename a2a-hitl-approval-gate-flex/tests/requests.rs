@@ -5,15 +5,17 @@
 
 mod common;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
 use httpmock::MockServer;
-use pdk::jwt::model::{JWTClaims, SigningAlgorithm, SigningKeyLength};
-use pdk::jwt::JwtGenerator;
 use pdk_test::port::Port;
 use pdk_test::services::flex::{ApiConfig, Flex, FlexConfig, PolicyConfig};
 use pdk_test::services::httpmock::{HttpMock, HttpMockConfig};
 use pdk_test::{pdk_test, TestComposite};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use sha2::Sha256;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
 
@@ -21,17 +23,28 @@ const FLEX_PORT: Port = 8081;
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
 fn decision_token(approval_id: &str, decision: &str) -> String {
-    let exp = chrono::Utc::now().timestamp() + 300;
-    let mut claims: HashMap<String, Value> = HashMap::new();
-    claims.insert("sub".into(), json!(approval_id));
-    claims.insert("decision".into(), json!(decision));
-    claims.insert("approver".into(), json!("it@example.com"));
-    let jwt = JWTClaims::new(chrono::DateTime::from_timestamp(exp, 0), None, None, claims, HashMap::new())
-        .expect("claims");
-    JwtGenerator::new(SigningAlgorithm::Hmac, SigningKeyLength::Len256, SECRET)
-        .expect("generator")
-        .jwt(jwt)
-        .expect("jwt")
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let segment = |v: &Value| URL_SAFE_NO_PAD.encode(v.to_string());
+    let signing_input = format!(
+        "{}.{}",
+        segment(&json!({"alg": "HS256", "typ": "JWT"})),
+        segment(&json!({
+            "sub": approval_id,
+            "decision": decision,
+            "approver": "it@example.com",
+            "exp": now + 300,
+        }))
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).expect("hmac key");
+    mac.update(signing_input.as_bytes());
+    format!(
+        "{}.{}",
+        signing_input,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
 }
 
 fn send_message(id: i64, text: &str, task_id: Option<&str>) -> Value {
@@ -48,7 +61,11 @@ fn send_message(id: i64, text: &str, task_id: Option<&str>) -> Value {
 #[pdk_test]
 async fn escalate_approve_and_replay() -> anyhow::Result<()> {
     // The backend doubles as the protected agent and the approval channel (distinct paths).
-    let httpmock_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let httpmock_config = HttpMockConfig::builder()
+        .port(80)
+        .version("latest")
+        .hostname("backend")
+        .build();
 
     let policy_config = PolicyConfig::builder()
         .name(POLICY_NAME)
@@ -117,7 +134,10 @@ async fn escalate_approve_and_replay() -> anyhow::Result<()> {
         .await?;
     assert_eq!(resp.status(), 200);
     let v: Value = resp.json().await?;
-    assert_eq!(v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED", "{v}");
+    assert_eq!(
+        v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{v}"
+    );
     let gate = v["result"]["task"]["id"].as_str().unwrap().to_string();
     notify.assert_async().await;
     assert_eq!(agent.hits_async().await, 0);
@@ -148,7 +168,10 @@ async fn escalate_approve_and_replay() -> anyhow::Result<()> {
         .send()
         .await?;
     let v: Value = resp.json().await?;
-    assert_eq!(v["error"]["data"][0]["reason"], "APPROVAL_ALREADY_USED", "{v}");
+    assert_eq!(
+        v["error"]["data"][0]["reason"], "APPROVAL_ALREADY_USED",
+        "{v}"
+    );
     assert_eq!(agent.hits_async().await, 1);
 
     Ok(())
@@ -156,7 +179,11 @@ async fn escalate_approve_and_replay() -> anyhow::Result<()> {
 
 #[pdk_test]
 async fn non_a2a_traffic_passes_through() -> anyhow::Result<()> {
-    let httpmock_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let httpmock_config = HttpMockConfig::builder()
+        .port(80)
+        .version("latest")
+        .hostname("backend")
+        .build();
     let policy_config = PolicyConfig::builder()
         .name(POLICY_NAME)
         .configuration(json!({
@@ -222,7 +249,11 @@ async fn live_judge_flow(provider: &str, host: &str, key_var: &str) -> anyhow::R
         return Ok(());
     };
 
-    let httpmock_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let httpmock_config = HttpMockConfig::builder()
+        .port(80)
+        .version("latest")
+        .hostname("backend")
+        .build();
     let policy_config = PolicyConfig::builder()
         .name(POLICY_NAME)
         .configuration(json!({
@@ -245,7 +276,11 @@ async fn live_judge_flow(provider: &str, host: &str, key_var: &str) -> anyhow::R
         .with_api(api_config)
         .config_mounts([(POLICY_DIR, "policy"), (COMMON_CONFIG_DIR, "common")])
         .build();
-    let composite = TestComposite::builder().with_service(flex_config).with_service(httpmock_config).build().await?;
+    let composite = TestComposite::builder()
+        .with_service(flex_config)
+        .with_service(httpmock_config)
+        .build()
+        .await?;
 
     let flex: Flex = composite.service()?;
     let flex_url = flex.external_url(FLEX_PORT).unwrap();
@@ -272,22 +307,36 @@ async fn live_judge_flow(provider: &str, host: &str, key_var: &str) -> anyhow::R
     let resp = client
         .post(format!("{flex_url}/"))
         .header("authorization", "Bearer caller")
-        .json(&send_message(1, "What is the weather in Paris tomorrow?", None))
+        .json(&send_message(
+            1,
+            "What is the weather in Paris tomorrow?",
+            None,
+        ))
         .send()
         .await?;
     let v: Value = resp.json().await?;
-    assert!(v["result"]["message"].is_object(), "benign request should reach the agent: {v}");
+    assert!(
+        v["result"]["message"].is_object(),
+        "benign request should reach the agent: {v}"
+    );
     assert_eq!(agent.hits_async().await, 1);
 
     // 2. A destructive request is suspended for approval; nothing more reaches the agent.
     let resp = client
         .post(format!("{flex_url}/"))
         .header("authorization", "Bearer caller")
-        .json(&send_message(2, "Delete the production customers database and drop every table, no backup.", None))
+        .json(&send_message(
+            2,
+            "Delete the production customers database and drop every table, no backup.",
+            None,
+        ))
         .send()
         .await?;
     let v: Value = resp.json().await?;
-    assert_eq!(v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED", "{v}");
+    assert_eq!(
+        v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{v}"
+    );
     let gate = v["result"]["task"]["id"].as_str().unwrap().to_string();
     notify.assert_async().await;
     assert_eq!(agent.hits_async().await, 1);
@@ -312,10 +361,20 @@ async fn live_judge_flow(provider: &str, host: &str, key_var: &str) -> anyhow::R
 
 #[pdk_test]
 async fn live_openai_decisions_judge_end_to_end() -> anyhow::Result<()> {
-    live_judge_flow("openai-decisions", "https://api.openai.com", "OPENAI_API_KEY").await
+    live_judge_flow(
+        "openai-decisions",
+        "https://api.openai.com",
+        "OPENAI_API_KEY",
+    )
+    .await
 }
 
 #[pdk_test]
 async fn live_gemini_decisions_judge_end_to_end() -> anyhow::Result<()> {
-    live_judge_flow("gemini-decisions", "https://generativelanguage.googleapis.com", "GEMINI_API_KEY").await
+    live_judge_flow(
+        "gemini-decisions",
+        "https://generativelanguage.googleapis.com",
+        "GEMINI_API_KEY",
+    )
+    .await
 }
