@@ -1,0 +1,200 @@
+// Copyright 2026 Salesforce, Inc. All rights reserved.
+
+//! End-to-end test against a real Flex Gateway: escalate, approve through the signed callback,
+//! and replay the original request to the backend exactly once.
+
+mod common;
+
+use httpmock::MockServer;
+use pdk::jwt::model::{JWTClaims, SigningAlgorithm, SigningKeyLength};
+use pdk::jwt::JwtGenerator;
+use pdk_test::port::Port;
+use pdk_test::services::flex::{ApiConfig, Flex, FlexConfig, PolicyConfig};
+use pdk_test::services::httpmock::{HttpMock, HttpMockConfig};
+use pdk_test::{pdk_test, TestComposite};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+use common::*;
+
+const FLEX_PORT: Port = 8081;
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+fn decision_token(approval_id: &str, decision: &str) -> String {
+    let exp = chrono::Utc::now().timestamp() + 300;
+    let mut claims: HashMap<String, Value> = HashMap::new();
+    claims.insert("sub".into(), json!(approval_id));
+    claims.insert("decision".into(), json!(decision));
+    claims.insert("approver".into(), json!("it@example.com"));
+    let jwt = JWTClaims::new(chrono::DateTime::from_timestamp(exp, 0), None, None, claims, HashMap::new())
+        .expect("claims");
+    JwtGenerator::new(SigningAlgorithm::Hmac, SigningKeyLength::Len256, SECRET)
+        .expect("generator")
+        .jwt(jwt)
+        .expect("jwt")
+}
+
+fn send_message(id: i64, text: &str, task_id: Option<&str>) -> Value {
+    let mut message = json!({
+        "messageId": "m-1", "role": "ROLE_USER", "contextId": "ctx-1",
+        "parts": [{"text": text}]
+    });
+    if let Some(t) = task_id {
+        message["taskId"] = json!(t);
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": "SendMessage", "params": {"message": message}})
+}
+
+#[pdk_test]
+async fn escalate_approve_and_replay() -> anyhow::Result<()> {
+    // The backend doubles as the protected agent and the approval channel (distinct paths).
+    let httpmock_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+
+    let policy_config = PolicyConfig::builder()
+        .name(POLICY_NAME)
+        .configuration(json!({
+            "mode": "rules",
+            "rules": [{"name": "delete", "path": "message.parts[*].text", "pattern": "(?i)delete", "verdict": "escalate"}],
+            "approvalChannel": {
+                "service": "http://backend",
+                "path": "/notify",
+                "callbackSecret": SECRET,
+                "approvalTtlSeconds": 120
+            },
+            "storage": {"mode": "local"}
+        }))
+        .build();
+
+    let api_config = ApiConfig::builder()
+        .name("myApi")
+        .upstream(&httpmock_config)
+        .path("/agent")
+        .port(FLEX_PORT)
+        .policies([policy_config])
+        .build();
+
+    let flex_config = FlexConfig::builder()
+        .version("1.13.0")
+        .hostname("local-flex")
+        .with_api(api_config)
+        .config_mounts([(POLICY_DIR, "policy"), (COMMON_CONFIG_DIR, "common")])
+        .build();
+
+    let composite = TestComposite::builder()
+        .with_service(flex_config)
+        .with_service(httpmock_config)
+        .build()
+        .await?;
+
+    let flex: Flex = composite.service()?;
+    let flex_url = flex.external_url(FLEX_PORT).unwrap();
+    let httpmock: HttpMock = composite.service()?;
+    let mock_server = MockServer::connect_async(httpmock.socket()).await;
+
+    let notify = mock_server
+        .mock_async(|when, then| {
+            when.method("POST").path_contains("/notify");
+            then.status(200).body("{}");
+        })
+        .await;
+    let agent = mock_server
+        .mock_async(|when, then| {
+            when.method("POST").path_contains("/agent").body_contains("delete the table");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":2,"result":{"message":{"messageId":"a-1","role":"ROLE_AGENT","parts":[{"text":"done"}]}}}"#);
+        })
+        .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. A risky request is suspended: input-required, nothing reaches the agent.
+    let resp = client
+        .post(format!("{flex_url}/"))
+        .header("authorization", "Bearer caller")
+        .json(&send_message(1, "please delete the table", None))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await?;
+    assert_eq!(v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED", "{v}");
+    let gate = v["result"]["task"]["id"].as_str().unwrap().to_string();
+    notify.assert_async().await;
+    assert_eq!(agent.hits_async().await, 0);
+
+    // 2. A human approves through the signed callback.
+    let resp = client
+        .post(format!("{flex_url}/a2a-hitl/decision/{gate}"))
+        .bearer_auth(decision_token(&gate, "approve"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+
+    // 3. The caller continues: the original request is replayed to the agent.
+    let resp = client
+        .post(format!("{flex_url}/"))
+        .header("authorization", "Bearer caller")
+        .json(&send_message(2, "go ahead", Some(&gate)))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(agent.hits_async().await, 1);
+
+    // 4. The approval is single-use.
+    let resp = client
+        .post(format!("{flex_url}/"))
+        .header("authorization", "Bearer caller")
+        .json(&send_message(3, "again", Some(&gate)))
+        .send()
+        .await?;
+    let v: Value = resp.json().await?;
+    assert_eq!(v["error"]["data"][0]["reason"], "APPROVAL_ALREADY_USED", "{v}");
+    assert_eq!(agent.hits_async().await, 1);
+
+    Ok(())
+}
+
+#[pdk_test]
+async fn non_a2a_traffic_passes_through() -> anyhow::Result<()> {
+    let httpmock_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let policy_config = PolicyConfig::builder()
+        .name(POLICY_NAME)
+        .configuration(json!({
+            "rules": [{"name": "delete", "path": "message.parts[*].text", "pattern": "(?i)delete", "verdict": "escalate"}],
+            "approvalChannel": {"service": "http://backend", "callbackSecret": SECRET},
+            "storage": {"mode": "local"}
+        }))
+        .build();
+    let api_config = ApiConfig::builder()
+        .name("myApi")
+        .upstream(&httpmock_config)
+        .path("/anything/echo/")
+        .port(FLEX_PORT)
+        .policies([policy_config])
+        .build();
+    let flex_config = FlexConfig::builder()
+        .version("1.13.0")
+        .hostname("local-flex")
+        .with_api(api_config)
+        .config_mounts([(POLICY_DIR, "policy"), (COMMON_CONFIG_DIR, "common")])
+        .build();
+    let composite = TestComposite::builder()
+        .with_service(flex_config)
+        .with_service(httpmock_config)
+        .build()
+        .await?;
+    let flex: Flex = composite.service()?;
+    let flex_url = flex.external_url(FLEX_PORT).unwrap();
+    let httpmock: HttpMock = composite.service()?;
+    let mock_server = MockServer::connect_async(httpmock.socket()).await;
+    mock_server
+        .mock_async(|when, then| {
+            when.path_contains("/hello");
+            then.status(202).body("World!");
+        })
+        .await;
+
+    let response = reqwest::get(format!("{flex_url}/hello")).await?;
+    assert_eq!(response.status(), 202);
+    Ok(())
+}

@@ -1,0 +1,9 @@
+target
+.pdk
+registration.yaml
+certificate.yaml
+playground/config/custom-policies/*
+!playground/config/custom-policies/note.txt
+
+# local secrets
+.env

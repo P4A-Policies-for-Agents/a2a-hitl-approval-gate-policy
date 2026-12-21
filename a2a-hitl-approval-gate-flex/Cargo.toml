@@ -1,0 +1,39 @@
+# Copyright 2026 Salesforce, Inc. All rights reserved.
+[package]
+name = "a2a_hitl_approval_gate"
+version = "1.0.0"
+rust-version = "1.88.0"
+edition = "2021"
+resolver = "2"
+
+[package.metadata.anypoint]
+group_id = "00000000-0000-0000-0000-000000000000"
+definition_asset_id = { name = "a2a-hitl-approval-gate", version = "1.0.0" }
+implementation_asset_id = "a2a-hitl-approval-gate-flex"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pdk = { version = "1.11.0", features = ["experimental", "enable_stop_iteration"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+anyhow = "1.0"
+regex = "1.11"
+uuid = { version = "1.0", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+pdk-unit = { version = "1.11.0", features = ["experimental", "enable_stop_iteration", "experimental_local_mode"] }
+pdk-test = { version = "1.11.0" }
+httpmock = "0.6"
+reqwest = { version = "0.12", features = ["json"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+bincode = "1"
+
+[profile.release]
+lto = true
+opt-level = 'z'
+strip = "debuginfo"
+panic = "abort"

@@ -1,0 +1,37 @@
+# Copyright 2026 Salesforce, Inc. All rights reserved.
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: ApiInstance
+metadata:
+  name: ingress-http
+spec:
+  address: http://0.0.0.0:8081
+  services:
+    upstream:
+      address: http://backend
+      routes:
+        - config:
+            destinationPath: /anything/echo/
+  policies:
+    - policyRef:
+        name: a2a-hitl-approval-gate-flex-v1-0 # This value will be overriden during 'make run' execution
+      config:
+        mode: rules
+        rules:
+          - name: destructive-verbs
+            path: message.parts[*].text
+            pattern: "(?i)\\b(delete|drop|wire|transfer)\\b"
+            verdict: escalate
+          - name: sql-drop
+            path: message.parts[*].text
+            pattern: "(?i)drop\\s+table"
+            verdict: block
+        approvalChannel:
+          service: http://backend
+          path: /anything/approval-request
+          callbackPath: /a2a-hitl/decision
+          # Playground-only secret. Use a long random value and a secret store in real deployments.
+          callbackSecret: playground-only-secret-change-me-0123456789
+          approvalTtlSeconds: 600
+        storage:
+          mode: local

@@ -1,0 +1,230 @@
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: Extension
+metadata:
+  labels:
+    title: A2A HITL Approval Gate
+    category: Security
+    description: >-
+      A2A v1.0 human-in-the-loop gate. Rules and an LLM or Decisions-API judge classify risky
+      SendMessage calls, suspend them as input-required, and forward only after a signed approval.
+    metadata/interfaceScope: api
+    metadata/capabilities/assetTypes: a2a_v1
+spec:
+  extends:
+    - name: extension-definition
+      namespace: default
+  properties:
+    mode:
+      type: string
+      title: Classification mode
+      description: "rules = deterministic rules only (needs at least one rule); llm-judge = judge only; both = rules first, then judge."
+      enum:
+        - rules
+        - llm-judge
+        - both
+      default: rules
+    rules:
+      type: array
+      title: Rules
+      description: "Deterministic rules, evaluated in order. A block hit denies; an escalate hit suspends for approval."
+      items:
+        type: object
+        properties:
+          name:
+            type: string
+            description: "Rule name, used in audit events and the approval request."
+          path:
+            type: string
+            description: "Dotted JSON path into the request body, e.g. message.parts[0].text. Empty means the whole body."
+          pattern:
+            type: string
+            description: "Optional regex matched against the value at path. Omit to match whenever the path exists."
+          verdict:
+            type: string
+            enum:
+              - escalate
+              - block
+            default: escalate
+        required:
+          - name
+          - verdict
+      default: []
+    judge:
+      type: object
+      title: Judge
+      description: "Risk judge. Required when mode is llm-judge or both."
+      properties:
+        provider:
+          type: string
+          enum:
+            - openai-decisions
+            - gemini-decisions
+            - openai-chat
+            - anthropic
+            - gemini
+          default: openai-decisions
+        service:
+          type: string
+          format: service
+          description: "Base URL of the judge API, e.g. https://api.openai.com."
+        path:
+          type: string
+          description: "Request path. Empty uses the provider default."
+        model:
+          type: string
+          description: "Model name. Defaults: gpt-6-luna (openai-decisions), gemini-decision-2 (gemini-decisions)."
+        apiKey:
+          type: string
+          description: "Judge API key."
+          "@context":
+            "@characteristics":
+              - security:sensitive
+        timeoutMs:
+          type: integer
+          default: 5000
+          minimum: 100
+        failMode:
+          type: string
+          description: "Outcome when the judge errors, times out, refuses or returns unparseable output."
+          enum:
+            - escalate
+            - block
+            - allow
+          default: escalate
+        questions:
+          type: array
+          title: Decisions questions
+          description: "Decisions providers only. Replaces the built-in yes/no risk questions when set. Yes always means risky. gemini-decisions names: letters, digits, _ and -."
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              instructions:
+                type: string
+              escalateAt:
+                type: number
+                description: "Escalate when probability or score is at or above this value."
+                default: 0.5
+              blockAt:
+                type: number
+                description: "Block when probability or score is at or above this value. Omit to never block."
+            required:
+              - name
+              - instructions
+        prompt:
+          type: object
+          title: Judge prompt
+          description: "System text sent to the judge is prefix + instructions + suffix. An empty string removes a part."
+          properties:
+            prefix:
+              type: string
+              description: "Always prepended. Empty removes the built-in guard text."
+            instructions:
+              type: string
+              description: "Main instructions. Empty uses the built-in text."
+            suffix:
+              type: string
+              description: "Always appended."
+            inputSelector:
+              type: string
+              format: dataweave
+              default: "#[null]"
+              description: "Selects what the judge sees from the request. null sends the whole body."
+              bindings:
+                payload:
+                  mimeType: json
+                attributes: false
+            maxInputBytes:
+              type: integer
+              default: 16384
+              minimum: 256
+    approvalChannel:
+      type: object
+      title: Approval channel
+      properties:
+        service:
+          type: string
+          format: service
+          description: "Base URL of the system that notifies approvers, e.g. a Slack workflow or ticketing webhook."
+        path:
+          type: string
+          default: /
+        timeoutMs:
+          type: integer
+          default: 5000
+          minimum: 100
+        callbackPath:
+          type: string
+          description: "Gateway path that receives signed decisions. The approval id is appended."
+          default: /a2a-hitl/decision
+        callbackSecret:
+          type: string
+          description: "HS256 secret (at least 32 bytes) that signs the approval-callback JWT."
+          "@context":
+            "@characteristics":
+              - security:sensitive
+        approvalTtlSeconds:
+          type: integer
+          default: 3600
+          minimum: 30
+        includeRequest:
+          type: boolean
+          description: "Include a truncated copy of the request in the approval notification."
+          default: true
+        timeoutAction:
+          type: string
+          description: "What happens when an approval expires unanswered."
+          enum:
+            - deny
+            - allow
+          default: deny
+      required:
+        - callbackSecret
+    storage:
+      type: object
+      title: Pending approval storage
+      properties:
+        mode:
+          type: string
+          description: "remote shares state across replicas (needs a Redis-backed store). local is single-replica only."
+          enum:
+            - remote
+            - local
+          default: remote
+        name:
+          type: string
+          default: a2a-hitl
+        encryptStoredBody:
+          type: boolean
+          description: "Encrypt the stored request body at rest (PDK experimental)."
+          default: false
+    auditSink:
+      type: object
+      title: Audit sink
+      description: "Optional. Receives one JSON event per decision."
+      properties:
+        service:
+          type: string
+          format: service
+        path:
+          type: string
+          default: /
+        timeoutMs:
+          type: integer
+          default: 2000
+          minimum: 100
+    principalHeader:
+      type: string
+      title: Principal header
+      description: "Header that identifies the caller. Approvals are bound to its hashed value, so only the same caller can resume a suspended call."
+      default: authorization
+    maxRequestBytes:
+      type: integer
+      title: Max request bytes
+      description: "Requests larger than this are denied, since the full body is stored while approval is pending."
+      default: 262144
+      minimum: 1024
+  required:
+    - approvalChannel
