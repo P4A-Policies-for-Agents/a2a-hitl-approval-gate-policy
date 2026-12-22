@@ -6,7 +6,7 @@
 //! an unidentified approver is refused, and the held request never reaches the agent.
 //!
 //! Approving needs an approver identity set by an upstream authentication policy. This rig has
-//! none, so the approval happy path (approve, single-use replay, reject, self-approval) is covered
+//! none, so the approval happy path (approve, single-use replay, reject) is covered
 //! by the pdk-unit tests in `src/tests.rs`, and by the live A2D run with an authentication policy
 //! in front of the gate.
 

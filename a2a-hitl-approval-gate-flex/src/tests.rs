@@ -622,12 +622,13 @@ fn only_listed_approvers_can_decide() {
 }
 
 #[test]
-fn self_approval_is_refused_even_when_listed() {
+fn requester_can_approve_its_own_request_when_listed() {
     let mut rig = rig(RigOpts {
         config: json!({"approvers": [APPROVER_CLIENT, "caller-app"]}),
         ..Default::default()
     });
-    // The requester is itself on the approver list.
+    // The agent asks for confirmation before completing a task: the requester is itself on the
+    // approver list and decides its own held request.
     let gate = escalate(
         &mut rig,
         as_client(
@@ -636,15 +637,18 @@ fn self_approval_is_refused_even_when_listed() {
         ),
     );
     let v = json_of(&rig.send(decide("caller-app", 2, &gate, "approve")));
-    assert_eq!(rpc_reason(&v), "SELF_APPROVAL_REFUSED");
-    assert_eq!(rig.forwarded(), 0);
-
-    // Another listed approver can still decide.
-    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 3, &gate, "approve")));
     assert_eq!(
         v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
         "{v}"
     );
+    assert_eq!(rig.forwarded(), 0, "approval alone does not forward");
+
+    // Resending on the same task releases the held request, once.
+    let v = json_of(&rig.send(as_client(
+        send_msg(ALICE, 3, "go ahead", Some(&gate)),
+        "caller-app",
+    )));
+    assert_eq!(rig.forwarded(), 1, "{v}");
 }
 
 #[test]

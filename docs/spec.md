@@ -79,8 +79,10 @@ must run before this one; otherwise no decision can be attributed and every deci
 - The approver label recorded in the audit trail is the `client_id` when present, otherwise `principal:<hash>`.
   The raw principal (which may be a credential) is never logged.
 - Submitter: a caller is the submitter of a gate when the credential fingerprint (hash of `principalHeader`)
-  matches, or when `client_id` matches the `client_id` recorded at hold time. The submitter cannot decide their
-  own gate.
+  matches, or when `client_id` matches the `client_id` recorded at hold time. A submitter that is also listed
+  in `approvers` may decide its own gate. This is the "agent asks for confirmation before completing a task"
+  pattern. The gate proves that a listed client confirmed the request, not that a human did. Keep a human-driven
+  client on the list if the confirmation must come from a person.
 
 ## Escalation and the gate Task
 
@@ -135,7 +137,6 @@ Checks, in order. Each refusal is a policy error (see the error table in the REA
 | Approver on `approvers` (by client id or principal) | `NOT_AN_APPROVER` (403). Checked before the gate is looked up, so an unlisted caller cannot tell whether a gate id exists. No state is written. |
 | `decision` is `approve` or `reject` | `INVALID_REQUEST` (400) |
 | Gate exists | `TASK_NOT_FOUND` (404) |
-| Approver is not the submitter | `SELF_APPROVAL_REFUSED` (403) |
 | Gate is Pending | recorded: Approved or Rejected, `approver` set, audit event `approved` / `rejected`. Answered with the gate Task |
 | Same decision as already recorded | idempotent: answered with the gate Task |
 | Conflicting decision (gate already decided or canceled) | `APPROVAL_ALREADY_DECIDED` (409) |
@@ -145,7 +146,8 @@ Only the first decision is recorded. A second approver cannot overturn it.
 
 `GetTask` on a gate id from an approver returns the **approver view**: the gate Task plus `requesterClientId`, the
 hold reason, `matchedRules`, and a truncated `request` when `includeRequest` is true. The caller's own `GetTask`
-returns the caller view. Any other caller gets `TASK_NOT_FOUND`.
+returns the caller view, even when the submitter is also listed. Any caller that is neither listed nor the
+submitter gets `TASK_NOT_FOUND`.
 
 ## States and continuation
 
@@ -204,7 +206,7 @@ the request.
 - Approver identity depends on the upstream authentication policy. The gate does not verify approvers itself.
   If the upstream policy is missing or misconfigured, decisions are refused (fail closed), but the gate cannot
   tell that apart from a wrong approver list.
-- Live A2D checks at 2.0.0 (approve, resume-once, reject, self-approval, non-approver) are not yet run; the
+- Live A2D checks at 2.1.0 (approve, resume-once, reject, self-approval, non-approver) are not yet run; the
   live-judge checks need provider keys.
 - The OpenAI and Gemini Decisions request and reply shapes were checked against the live APIs on 2026-12-21 with the
   policy's own request bodies (unit tests replay those replies). Live smoke checks for the rest of the flow are not

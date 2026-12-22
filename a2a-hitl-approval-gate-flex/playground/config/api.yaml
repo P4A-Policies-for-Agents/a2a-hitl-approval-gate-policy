@@ -14,7 +14,7 @@ spec:
             destinationPath: /anything/echo/
   policies:
     - policyRef:
-        name: a2a-hitl-approval-gate-flex-v2-0 # This value will be overriden during 'make run' execution
+        name: a2a-hitl-approval-gate-flex-v2-1 # This value will be overriden during 'make run' execution
         namespace: default
       config:
         mode: rules

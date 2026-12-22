@@ -96,6 +96,13 @@ storage:
   mode: remote
 ```
 
+### Upgrading from 2.0.0
+
+Version 2.1.0 lets a listed client decide its own held request. The 2.0.0 refusal (`SELF_APPROVAL_REFUSED`)
+is removed. This is the pattern where an agent asks for confirmation before it completes a task. The
+approval proves that a listed client confirmed the request, not that a human did. Keep approvers that must be
+humans on a separate, human-driven client. No stored-record or configuration changes.
+
 ### Upgrading from 1.x
 
 Version 2.0.0 removes the callback route, the `callbackPath` and `callbackSecret` properties, and the
@@ -115,13 +122,12 @@ the approver's view, not in the caller's response.
 | --- | --- | --- | --- |
 | `BLOCKED_BY_POLICY` | -32020 | 403 | A rule or the judge blocked the request. |
 | `NOT_AN_APPROVER` | -32020 | 403 | A decision came from a client or principal not on `approvers`. Checked before the gate is looked up. |
-| `SELF_APPROVAL_REFUSED` | -32020 | 403 | The approver submitted the request they are deciding. |
 | `APPROVAL_ALREADY_DECIDED` | -32020 | 409 | A conflicting decision: the gate is already approved, rejected or canceled. |
 | `APPROVAL_ALREADY_USED` | -32020 | 403 | A resume after the approved request was already forwarded. |
 | `APPROVAL_TIMED_OUT` | -32020 | 403 | A resume or decision after the approval window with `timeoutAction: deny`. |
 | `APPROVAL_STORE_UNAVAILABLE` | -32020 | 503 | Shared storage failed. Fails closed. |
 | `APPROVAL_CHANNEL_UNAVAILABLE` | -32020 | 503 | The approval notification failed. Fails closed. |
-| `TASK_NOT_FOUND` | -32001 | 404 | Unknown gate id, or a caller other than the submitter asked for it. |
+| `TASK_NOT_FOUND` | -32001 | 404 | Unknown gate id, or a caller that is neither listed nor the submitter asked for it. |
 | `TASK_NOT_CANCELLABLE` | -32002 | 409 | `CancelTask` on a gate that is already terminal (rejected, expired or completed). |
 | `UNSUPPORTED_OPERATION` | -32004 | 400 | `SubscribeToTask` on a gate id. |
 | `VERSION_NOT_SUPPORTED` | -32009 | 400 | Legacy v0.3 method. |

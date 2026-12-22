@@ -343,7 +343,6 @@ pub fn is_gate_id(id: &str) -> bool {
 pub enum Fail {
     Blocked,
     NotAnApprover,
-    SelfApproval,
     AlreadyDecided,
     ApprovalTimedOut,
     ApprovalConsumed,
@@ -369,7 +368,6 @@ impl Fail {
         let (rpc_code, http_status, reason) = match self {
             Fail::Blocked => (POLICY_RPC_CODE, 403, "BLOCKED_BY_POLICY"),
             Fail::NotAnApprover => (POLICY_RPC_CODE, 403, "NOT_AN_APPROVER"),
-            Fail::SelfApproval => (POLICY_RPC_CODE, 403, "SELF_APPROVAL_REFUSED"),
             Fail::AlreadyDecided => (POLICY_RPC_CODE, 409, "APPROVAL_ALREADY_DECIDED"),
             Fail::ApprovalTimedOut => (POLICY_RPC_CODE, 403, "APPROVAL_TIMED_OUT"),
             Fail::ApprovalConsumed => (POLICY_RPC_CODE, 403, "APPROVAL_ALREADY_USED"),

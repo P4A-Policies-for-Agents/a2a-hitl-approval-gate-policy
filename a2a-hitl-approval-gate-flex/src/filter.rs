@@ -105,16 +105,6 @@ fn approver_label(settings: &Settings, party: &Party) -> Option<String> {
     })
 }
 
-/// True when `party` is the party that submitted the held request, by credential or by client
-/// id. An approver may never decide a request they submitted.
-fn same_party(rec: &Record, party: &Party) -> bool {
-    (party.credential && rec.principal == party.principal)
-        || party
-            .client_id
-            .as_deref()
-            .is_some_and(|c| c == rec.caller_client_id)
-}
-
 // ── audit ───────────────────────────────────────────────────────────────────────────────────
 
 struct Audit<'a> {
@@ -690,7 +680,7 @@ async fn escalate<S: DataStorage>(
 
 /// An approver's `SendMessage` naming a gate task and carrying a decision. Order of checks:
 /// allow-list first (so a non-approver learns nothing about the gate task), then the decision
-/// value, then the task, then the self-approval rule. The decision is recorded with a CAS, so
+/// value, then the task. The decision is recorded with a CAS, so
 /// concurrent replicas agree on a single outcome.
 #[allow(clippy::too_many_arguments)]
 async fn handle_decision<S: DataStorage>(
@@ -724,13 +714,6 @@ async fn handle_decision<S: DataStorage>(
         Ok(None) => return a2a::error_response(wire, Fail::TaskNotFound, "task not found"),
         Ok(Some(r)) => r,
     };
-    if same_party(&rec, party) {
-        return a2a::error_response(
-            wire,
-            Fail::SelfApproval,
-            "an approver cannot decide a request they submitted",
-        );
-    }
     let want = match decision {
         Decision::Approve => State::Approved,
         Decision::Reject => State::Rejected,
@@ -933,9 +916,9 @@ async fn handle_gate_task_op<S: DataStorage>(
         Ok(Some(r)) => r,
     };
     if rec.principal != party.principal {
-        // Approvers other than the requester may read the gate task, including the preview, so
-        // they can decide it. Everyone else gets the same answer as for an unknown task id.
-        let approver = approver_label(settings, party).is_some() && !same_party(&rec, party);
+        // Listed approvers may read the gate task, including the preview, so they can decide it.
+        // Everyone else gets the same answer as for an unknown task id.
+        let approver = approver_label(settings, party).is_some();
         if !(approver && matches!(op, Op::GetTask)) {
             return a2a::error_response(wire, Fail::TaskNotFound, "task not found");
         }

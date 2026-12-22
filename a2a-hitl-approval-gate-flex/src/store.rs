@@ -45,8 +45,8 @@ pub struct Record {
     pub context_id: String,
     /// SHA-256 hex of the principal header value (`anon` when absent).
     pub principal: String,
-    /// Client id the upstream authentication policy set for the caller ("" when absent). Used
-    /// to refuse self-approval.
+    /// Client id the upstream authentication policy set for the caller ("" when absent). Shown
+    /// to approvers as `requesterClientId`.
     pub caller_client_id: String,
     /// A2A operation name of the stored request (`SendMessage` / `SendStreamingMessage`).
     pub op: String,
