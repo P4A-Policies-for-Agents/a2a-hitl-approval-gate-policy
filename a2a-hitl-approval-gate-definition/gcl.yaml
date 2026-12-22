@@ -155,6 +155,14 @@ spec:
       description: "How long a held request waits for a decision before it expires."
       default: 3600
       minimum: 30
+    pendingMessage:
+      type: string
+      title: Caller text while pending
+      description: "Status text the caller receives while a request is held (TASK_STATE_INPUT_REQUIRED). Caller-facing: keep rule and judge detail out. Up to 1024 characters. Empty uses the built-in text, which asks the caller to poll GetTask and resend once approved."
+    approvedMessage:
+      type: string
+      title: Caller text once approved
+      description: "Status text the caller receives after approval, still TASK_STATE_INPUT_REQUIRED. Should tell the caller to resend the original message with message.taskId set. Up to 1024 characters. Empty uses the built-in text."
     timeoutAction:
       type: string
       title: Action on expiry

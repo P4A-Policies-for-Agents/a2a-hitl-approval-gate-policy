@@ -100,6 +100,8 @@ pub struct Config {
     pub approval_channel: Option<ApprovalChannelConfig>,
     #[serde(alias = "approvalTtlSeconds")]
     pub approval_ttl_seconds: Option<i64>,
+    #[serde(alias = "approvedMessage")]
+    pub approved_message: Option<String>,
     #[serde(alias = "approvers")]
     pub approvers: Vec<String>,
     #[serde(alias = "auditSink")]
@@ -112,6 +114,8 @@ pub struct Config {
     pub max_request_bytes: Option<i64>,
     #[serde(alias = "mode")]
     pub mode: Option<String>,
+    #[serde(alias = "pendingMessage")]
+    pub pending_message: Option<String>,
     #[serde(alias = "principalHeader")]
     pub principal_header: Option<String>,
     #[serde(alias = "rules")]

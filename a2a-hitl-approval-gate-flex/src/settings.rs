@@ -10,6 +10,11 @@ use crate::judge::{self, JudgeSettings, Provider, Question};
 use crate::rules::{self, CompiledRule, Severity};
 
 pub const MIN_APPROVAL_TTL_SECS: u64 = 30;
+/// Longest caller-facing status text accepted from configuration.
+pub const MAX_CALLER_TEXT_CHARS: usize = 1024;
+pub const DEFAULT_PENDING_TEXT: &str = "Human approval required before this request can proceed. Poll GetTask with this task id; once approved, resend the message with message.taskId set to this task id.";
+pub const DEFAULT_APPROVED_TEXT: &str =
+    "Approved. Resend the original message with message.taskId set to this task id to proceed.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -34,6 +39,10 @@ pub struct ApprovalSettings {
     pub timeout_action: TimeoutAction,
     /// Client ids (or principals) allowed to decide gate tasks. Never empty.
     pub approvers: Vec<String>,
+    /// Caller-facing status text while a request is held. Never empty.
+    pub pending_text: String,
+    /// Caller-facing status text once a held request is approved. Never empty.
+    pub approved_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -117,7 +126,22 @@ impl Settings {
             other => return Err(format!("unknown timeoutAction '{}'", other)),
         };
         let channel = c.approval_channel.as_ref();
+        let caller_text = |v: &Option<String>, default: &str| -> Result<String, String> {
+            let text = v.as_deref().map(str::trim).unwrap_or("");
+            if text.is_empty() {
+                return Ok(default.to_string());
+            }
+            if text.chars().count() > MAX_CALLER_TEXT_CHARS {
+                return Err(format!(
+                    "caller text must be at most {} characters",
+                    MAX_CALLER_TEXT_CHARS
+                ));
+            }
+            Ok(text.to_string())
+        };
         let approval = ApprovalSettings {
+            pending_text: caller_text(&c.pending_message, DEFAULT_PENDING_TEXT)?,
+            approved_text: caller_text(&c.approved_message, DEFAULT_APPROVED_TEXT)?,
             path: norm_path(
                 channel.and_then(|ac| ac.path.as_deref()).unwrap_or("/"),
                 "/",

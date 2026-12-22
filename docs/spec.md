@@ -94,8 +94,8 @@ The gate Task the caller sees (`TASK_STATE_*` by state):
 
 | Gate state | Task state | Caller-facing status text |
 | --- | --- | --- |
-| Pending | `TASK_STATE_INPUT_REQUIRED` | Human approval required; poll `GetTask`, then resend with `message.taskId` set |
-| Approved | `TASK_STATE_INPUT_REQUIRED` | Approved; resend the original message with `message.taskId` set |
+| Pending | `TASK_STATE_INPUT_REQUIRED` | `pendingMessage` if set; otherwise the built-in text: human approval required, poll `GetTask`, then resend with `message.taskId` set |
+| Approved | `TASK_STATE_INPUT_REQUIRED` | `approvedMessage` if set; otherwise the built-in text: approved, resend the original message with `message.taskId` set |
 | Rejected | `TASK_STATE_REJECTED` | Rejected |
 | Expired | `TASK_STATE_REJECTED` | Approval timed out |
 | Canceled | `TASK_STATE_CANCELED` | Canceled by the caller |

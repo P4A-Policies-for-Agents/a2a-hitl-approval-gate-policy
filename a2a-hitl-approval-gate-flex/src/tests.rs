@@ -1278,3 +1278,81 @@ fn oversized_judge_input_is_never_allowed_on_a_prefix_alone() {
     rig.send(send_msg(ALICE, 2, "hello", None));
     assert_eq!(rig.forwarded(), 1);
 }
+
+// ── caller-facing input-required text ───────────────────────────────────────────────────────
+
+fn caller_text(task: &Value) -> &str {
+    task["status"]["message"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+#[test]
+fn configured_input_required_texts_are_returned_to_the_caller() {
+    let mut rig = rig(RigOpts {
+        config: json!({
+            "pendingMessage": "Waiting for sign-off from the finance desk.",
+            "approvedMessage": "Signed off. Send the request again with this task id."
+        }),
+        ..RigOpts::default()
+    });
+    let v = json_of(&rig.send(send_msg(ALICE, 1, "please delete the customer table", None)));
+    let task = &v["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert_eq!(
+        caller_text(task),
+        "Waiting for sign-off from the finance desk."
+    );
+    let gate = task["id"].as_str().unwrap().to_string();
+
+    // Approved is still input-required for the caller, with the approved text.
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve")));
+    let task = &v["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert_eq!(
+        caller_text(task),
+        "Signed off. Send the request again with this task id."
+    );
+
+    // GetTask from the submitter returns the same approved text.
+    let v = json_of(&rig.send(get_task(ALICE, 3, &gate)));
+    assert_eq!(
+        caller_text(&v["result"]),
+        "Signed off. Send the request again with this task id."
+    );
+    assert_eq!(rig.forwarded(), 0, "approval alone does not forward");
+}
+
+#[test]
+fn blank_caller_text_falls_back_to_the_built_in_text() {
+    let mut rig = rig(RigOpts {
+        config: json!({"pendingMessage": "   ", "approvedMessage": ""}),
+        ..RigOpts::default()
+    });
+    let v = json_of(&rig.send(send_msg(ALICE, 1, "please delete the customer table", None)));
+    let task = &v["result"]["task"];
+    assert_eq!(caller_text(task), crate::settings::DEFAULT_PENDING_TEXT);
+    let gate = task["id"].as_str().unwrap().to_string();
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve")));
+    assert_eq!(
+        caller_text(&v["result"]["task"]),
+        crate::settings::DEFAULT_APPROVED_TEXT
+    );
+}
+
+#[test]
+fn overlong_caller_text_fails_to_load() {
+    let hits = Rc::new(Cell::new(0));
+    let too_long = "x".repeat(crate::settings::MAX_CALLER_TEXT_CHARS + 1);
+    let mut tester = bare_tester(
+        merge(base_config(), json!({"pendingMessage": too_long})),
+        hits.clone(),
+    );
+    assert_eq!(
+        tester
+            .request(UnitHttpRequest::get().with_path("/hello"))
+            .status_code(),
+        503
+    );
+    assert_eq!(hits.get(), 0);
+}

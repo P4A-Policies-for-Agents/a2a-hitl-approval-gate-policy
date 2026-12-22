@@ -72,6 +72,8 @@ answers `allow` on the visible part.
 | `judge.failMode` | `escalate` | Outcome on judge error, timeout, refusal or unparseable output (`escalate`, `block`, `allow`). |
 | `approvers` | required | Non-empty list of client ids (preferred) or authentication principals allowed to approve or reject. Matched against the identity an upstream authentication policy sets. |
 | `approvalTtlSeconds` | `3600` (min 30) | How long a held request waits for a decision before it expires. |
+| `pendingMessage` | built-in | Caller-facing status text while a request is held (`TASK_STATE_INPUT_REQUIRED`). Up to 1024 characters. Keep rule and judge detail out; that goes to the approver view. Empty uses the built-in text, which asks the caller to poll `GetTask` and resend once approved. |
+| `approvedMessage` | built-in | Caller-facing status text once approved (still `TASK_STATE_INPUT_REQUIRED`). Up to 1024 characters. Should tell the caller to resend the original message with `message.taskId` set. Empty uses the built-in text. |
 | `timeoutAction` | `deny` | `allow` forwards the original request when a gate expires unanswered. `deny` answers the resume with `APPROVAL_TIMED_OUT`. |
 | `includeRequest` | `true` | Include a truncated copy of the held request in the approver's view of the gate Task and in the notification. |
 | `approvalChannel.service` / `path` / `timeoutMs` | none | Optional. Notifies an out-of-band system (chat, ticketing) that a request is waiting. Not part of A2A. Without it, the caller relays the gate task id to the approver. A failed notification fails closed. |

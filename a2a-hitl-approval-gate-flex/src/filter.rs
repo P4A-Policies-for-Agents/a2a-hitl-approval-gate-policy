@@ -63,8 +63,6 @@ fn json_headers() -> Vec<(String, String)> {
 struct Party {
     /// SHA-256 fingerprint of the principal-header value (`anon` when absent).
     principal: String,
-    /// True when the principal header was present; distinguishes a real credential from `anon`.
-    credential: bool,
     client_id: Option<String>,
     /// Authentication principal. May be a raw credential: never logged or echoed.
     auth_principal: Option<String>,
@@ -79,7 +77,6 @@ impl Party {
         };
         Party {
             principal: store::principal_fingerprint(principal_raw),
-            credential: principal_raw.is_some_and(|v| !v.trim().is_empty()),
             client_id,
             auth_principal,
         }
@@ -150,24 +147,41 @@ async fn audit(http: &HttpClient, config: &Config, settings: &Settings, a: Audit
 // ── gate task rendering ─────────────────────────────────────────────────────────────────────
 
 /// The gate task as A2A v1.0 Task JSON. `approver_view` carries the approver-only metadata
-/// (why the request was held, and a preview of it); callers never receive it.
-fn gate_task(rec: &Record, approver_view: Option<Value>) -> Value {
+/// (why the request was held, and a preview of it); callers never receive it. The two
+/// input-required texts come from configuration (`pendingMessage` / `approvedMessage`).
+fn gate_task(rec: &Record, settings: &Settings, approver_view: Option<Value>) -> Value {
     let (state, text, ts) = match rec.state {
         State::Pending => (
             "TASK_STATE_INPUT_REQUIRED",
             // Caller-facing: no rule names or judge output. Those go to the approver and the audit sink.
-            "Human approval required before this request can proceed. Poll GetTask with this task id; once approved, resend the message with message.taskId set to this task id.".to_string(),
+            settings.approval.pending_text.clone(),
             rec.created_at,
         ),
         State::Approved => (
             "TASK_STATE_INPUT_REQUIRED",
-            "Approved. Resend the original message with message.taskId set to this task id to proceed.".to_string(),
+            settings.approval.approved_text.clone(),
             rec.decided_at,
         ),
-        State::Rejected => ("TASK_STATE_REJECTED", "Rejected.".to_string(), rec.decided_at.max(rec.created_at)),
-        State::Expired => ("TASK_STATE_REJECTED", "Approval timed out.".to_string(), rec.expires_at),
-        State::Canceled => ("TASK_STATE_CANCELED", "Canceled by the caller.".to_string(), rec.decided_at.max(rec.created_at)),
-        State::Consumed => ("TASK_STATE_COMPLETED", "Approved and forwarded.".to_string(), rec.decided_at.max(rec.created_at)),
+        State::Rejected => (
+            "TASK_STATE_REJECTED",
+            "Rejected.".to_string(),
+            rec.decided_at.max(rec.created_at),
+        ),
+        State::Expired => (
+            "TASK_STATE_REJECTED",
+            "Approval timed out.".to_string(),
+            rec.expires_at,
+        ),
+        State::Canceled => (
+            "TASK_STATE_CANCELED",
+            "Canceled by the caller.".to_string(),
+            rec.decided_at.max(rec.created_at),
+        ),
+        State::Consumed => (
+            "TASK_STATE_COMPLETED",
+            "Approved and forwarded.".to_string(),
+            rec.decided_at.max(rec.created_at),
+        ),
     };
     a2a::task_json(
         &rec.approval_id,
@@ -673,7 +687,7 @@ async fn escalate<S: DataStorage>(
         },
     )
     .await;
-    task_reply(wire, op, gate_task(&record, None))
+    task_reply(wire, op, gate_task(&record, settings, None))
 }
 
 // ── approver decisions ──────────────────────────────────────────────────────────────────────
@@ -709,11 +723,11 @@ async fn handle_decision<S: DataStorage>(
             "decision must be \"approve\" or \"reject\"",
         );
     };
-    let rec = match hitl.get(id, now).await {
+    match hitl.get(id, now).await {
         Err(e) => return store_fail(wire, &e),
         Ok(None) => return a2a::error_response(wire, Fail::TaskNotFound, "task not found"),
-        Ok(Some(r)) => r,
-    };
+        Ok(Some(_)) => {}
+    }
     let want = match decision {
         Decision::Approve => State::Approved,
         Decision::Reject => State::Rejected,
@@ -757,10 +771,12 @@ async fn handle_decision<S: DataStorage>(
                 },
             )
             .await;
-            task_reply(wire, op, gate_task(&r, None))
+            task_reply(wire, op, gate_task(&r, settings, None))
         }
         // The same decision again (retry or a second approver agreeing): answer with the task.
-        Ok(Updated::Unchanged(r)) if r.state == want => task_reply(wire, op, gate_task(&r, None)),
+        Ok(Updated::Unchanged(r)) if r.state == want => {
+            task_reply(wire, op, gate_task(&r, settings, None))
+        }
         Ok(Updated::Unchanged(r)) if r.state == State::Expired => {
             a2a::error_response(wire, Fail::ApprovalTimedOut, "approval timed out")
         }
@@ -881,7 +897,7 @@ async fn handle_continuation<S: DataStorage>(
         // Rejected and canceled tasks answer with their terminal Task, not an error: the caller
         // reads the state the same way it reads any A2A task.
         State::Pending | State::Rejected | State::Canceled => {
-            task_reply(wire, op, gate_task(&rec, None))
+            task_reply(wire, op, gate_task(&rec, settings, None))
         }
         State::Expired => a2a::error_response(wire, Fail::ApprovalTimedOut, "approval timed out"),
         State::Consumed => {
@@ -925,11 +941,11 @@ async fn handle_gate_task_op<S: DataStorage>(
         return a2a::task_response(
             wire,
             op,
-            gate_task(&rec, Some(approver_view(&rec, settings))),
+            gate_task(&rec, settings, Some(approver_view(&rec, settings))),
         );
     }
     match op {
-        Op::GetTask => a2a::task_response(wire, op, gate_task(&rec, None)),
+        Op::GetTask => a2a::task_response(wire, op, gate_task(&rec, settings, None)),
         Op::Subscribe => a2a::error_response(
             wire,
             Fail::Unsupported,
@@ -970,10 +986,10 @@ async fn handle_gate_task_op<S: DataStorage>(
                         },
                     )
                     .await;
-                    a2a::task_response(wire, op, gate_task(&r, None))
+                    a2a::task_response(wire, op, gate_task(&r, settings, None))
                 }
                 Ok(Updated::Unchanged(r)) if r.state == State::Canceled => {
-                    a2a::task_response(wire, op, gate_task(&r, None))
+                    a2a::task_response(wire, op, gate_task(&r, settings, None))
                 }
                 Ok(Updated::Unchanged(_)) => a2a::error_response(
                     wire,
