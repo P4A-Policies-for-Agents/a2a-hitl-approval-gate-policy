@@ -3,11 +3,15 @@
 Scope: A2A **v1.0 only**. Classification is by JSON-RPC method name and HTTP route, never by the
 `A2A-Version` header.
 
+Design rule: the gate uses only what A2A v1.0 defines. A held request is an `input-required` Task. The
+approver's decision is a `SendMessage` on that Task. The caller resumes with a follow-up `SendMessage` on the
+same Task. Nothing outside A2A (callback routes, signed tokens, decision APIs) is part of the gate.
+
 ## Classification of inbound traffic
 
 | Traffic | Result |
 | --- | --- |
-| JSON-RPC `SendMessage`, `SendStreamingMessage` | gated (rules / judge) |
+| JSON-RPC `SendMessage`, `SendStreamingMessage` | gated (rules / judge), or a decision or continuation if `message.taskId` is a gate id |
 | JSON-RPC `GetTask`, `CancelTask`, `SubscribeToTask` | answered locally if the id is a gate id (`hitl-...`), otherwise passed through |
 | HTTP+JSON `POST /message:send`, `/message:stream`, `GET /tasks/{id}`, `POST /tasks/{id}:cancel`, `:subscribe` | same as the JSON-RPC equivalents; a tenant prefix is allowed, so the tail is matched |
 | Legacy v0.3 slash methods (`message/send`, `tasks/get`, ...) | rejected, `VERSION_NOT_SUPPORTED` (-32009) |
@@ -21,6 +25,13 @@ resolved, `\` treated as `/`. Over-matching is the safe direction, so a decoded 
 
 Send bodies larger than `maxRequestBytes` get `REQUEST_TOO_LARGE`, checked after classification so
 non-send traffic is never limited.
+
+Message routing for a send with a gate id in `message.taskId`:
+
+1. A data part carrying `decision` (`{"data": {"decision": "approve" | "reject"}}`, first such part wins) is an
+   **approver decision**. It is answered by the gateway and never forwarded.
+2. Any other message is a **continuation** (resume).
+3. A send without a gate id is gated normally.
 
 ## Rules
 
@@ -40,9 +51,9 @@ instructions fall back to built-in text only when unset). Allowed placeholders: 
 `{{transport}}`, `{{contextId}}`, `{{principal}}`, `{{matchedRules}}`. Unknown placeholders, and
 `{{request}}`, are rejected at configure time: the untrusted request never enters the system prompt.
 The request is sent as a separate user/input turn, optionally narrowed by `inputSelector` (a null or failing
-selector falls back to `params`), and cut to `maxInputBytes`. A cut input can hide risky content behind padding, so a request whose input exceeded
-`maxInputBytes` is never allowed on the judge's say-so: the verdict is raised to at least `escalate` (a judge
-`block` still blocks), independent of `failMode`.
+selector falls back to `params`), and cut to `maxInputBytes`. A cut input can hide risky content behind padding,
+so a request whose input exceeded `maxInputBytes` is never allowed on the judge's say-so: the verdict is raised
+to at least `escalate` (a judge `block` still blocks), independent of `failMode`.
 
 Providers:
 
@@ -55,72 +66,132 @@ Providers:
   system turn, so the composed prompt text leads every question's instructions and the shared `input` holds
   only the untrusted request. Thresholds differ between models (Decision 1 clamps to 0.01..0.99), so
   recalibrate `escalateAt` / `blockAt` when switching. A safety block is HTTP 400 and follows `failMode`.
-- `openai-chat`, `anthropic`, `gemini` (generateContent): verdict JSON; the `questions` list is ignored. Any judge error, timeout, refusal or parse failure applies `failMode`.
+- `openai-chat`, `anthropic`, `gemini` (generateContent): verdict JSON; the `questions` list is ignored. Any judge
+  error, timeout, refusal or parse failure applies `failMode`.
+
+## Approver identity
+
+An approver is identified by the **`Authentication`** data an upstream authentication policy sets on the
+filter chain. This policy reads it and never authenticates callers itself. An upstream authentication policy
+must run before this one; otherwise no decision can be attributed and every decision is refused.
+
+- Listed: `client_id` or `principal` equals an entry in `approvers`. Client ids are preferred.
+- The approver label recorded in the audit trail is the `client_id` when present, otherwise `principal:<hash>`.
+  The raw principal (which may be a credential) is never logged.
+- Submitter: a caller is the submitter of a gate when the credential fingerprint (hash of `principalHeader`)
+  matches, or when `client_id` matches the `client_id` recorded at hold time. The submitter cannot decide their
+  own gate.
 
 ## Escalation and the gate Task
 
-On escalate: create a `Pending` record under DataStorage key `hitl:{gateId}` (`StoreMode::Absent`), POST the
-notification, return the gate Task. If the notification fails the record is marked `Rejected` and the caller
-gets `APPROVAL_CHANNEL_UNAVAILABLE`. `approvalId == gateId == Task.id`.
+On escalate: create a `Pending` record under DataStorage key `hitl:{gateId}` (`StoreMode::Absent`). If an approval
+channel is configured, POST the notification. If that fails, the record is marked `Rejected` and the caller gets
+`APPROVAL_CHANNEL_UNAVAILABLE`. Otherwise return the gate Task. `approvalId == gateId == Task.id`.
 
-Notification body: `event: approval_required`, `approvalId`, `gateTaskId`, `contextId`, `principal` (hash),
-`method`, `transport`, `reason`, `matchedRules`, `judgeReasons`, `expiresAt`, `callback{method,path}`, and a
-truncated `request` when `includeRequest` is true.
+The gate Task the caller sees (`TASK_STATE_*` by state):
+
+| Gate state | Task state | Caller-facing status text |
+| --- | --- | --- |
+| Pending | `TASK_STATE_INPUT_REQUIRED` | Human approval required; poll `GetTask`, then resend with `message.taskId` set |
+| Approved | `TASK_STATE_INPUT_REQUIRED` | Approved; resend the original message with `message.taskId` set |
+| Rejected | `TASK_STATE_REJECTED` | Rejected |
+| Expired | `TASK_STATE_REJECTED` | Approval timed out |
+| Canceled | `TASK_STATE_CANCELED` | Canceled by the caller |
+| Consumed | `TASK_STATE_COMPLETED` | Approved and forwarded |
+
+Caller-facing text never includes rule names or judge output.
 
 A streaming send that escalates returns a single SSE event carrying the gate Task.
 
-## Approval callback
+### Approval notification (optional)
 
-`POST {callbackPath}/{approvalId}` with `Authorization: Bearer <JWT>`:
+If `approvalChannel` is set, the gate POSTs a JSON body to it. This is a plain outbound webhook. It is not part of
+A2A, and the approver's decision still comes back in-band. Body: `event: approval_required`, `approvalId`,
+`gateTaskId`, `contextId`, `principal` (hash), `method`, `transport`, `reason`, `matchedRules`, `judgeReasons`,
+`expiresAt`, and a truncated `request` when `includeRequest` is true. Without a channel the caller relays the gate
+task id to the approver.
 
-- HS256, secret = `approvalChannel.callbackSecret` (at least 32 bytes). The policy verifies the signature itself (HMAC-SHA256, constant-time compare) and accepts only `alg: HS256`; `none`, other algorithms and tokens with extra segments are refused. The PDK `jwt` feature is deliberately not enabled, which keeps the RSA and `chrono` crates out of the build.
-- Claims: `sub` = approvalId, `decision` = `approve` | `reject`, `exp` mandatory, `approver` optional.
+## Approver decisions
 
-| Status | Meaning |
+An approver sends a `SendMessage` whose `message.taskId` is the gate id and whose parts include a data part. The
+body below is the `params` of a JSON-RPC `SendMessage`, or the body of `POST /message:send`:
+
+```json
+{
+  "message": {
+    "role": "ROLE_USER",
+    "taskId": "hitl-<uuid>",
+    "parts": [{ "data": { "decision": "approve" } }]
+  }
+}
+```
+
+`decision` is `approve` or `reject`. The gateway answers this message itself and never forwards it to the agent.
+
+Checks, in order. Each refusal is a policy error (see the error table in the README):
+
+| Check | Failure |
 | --- | --- |
-| 200 | decision recorded |
-| 200 | same decision already recorded (idempotent) |
-| 401 | missing, invalid or expired token, or `sub` mismatch |
-| 404 | unknown approval id |
-| 405 | not a POST |
-| 409 | conflicting decision, or the call was already canceled or consumed |
-| 410 | approval expired |
-| 503 | storage unavailable |
+| Approver on `approvers` (by client id or principal) | `NOT_AN_APPROVER` (403). Checked before the gate is looked up, so an unlisted caller cannot tell whether a gate id exists. No state is written. |
+| `decision` is `approve` or `reject` | `INVALID_REQUEST` (400) |
+| Gate exists | `TASK_NOT_FOUND` (404) |
+| Approver is not the submitter | `SELF_APPROVAL_REFUSED` (403) |
+| Gate is Pending | recorded: Approved or Rejected, `approver` set, audit event `approved` / `rejected`. Answered with the gate Task |
+| Same decision as already recorded | idempotent: answered with the gate Task |
+| Conflicting decision (gate already decided or canceled) | `APPROVAL_ALREADY_DECIDED` (409) |
+| Gate expired | `APPROVAL_TIMED_OUT` (403) |
+
+Only the first decision is recorded. A second approver cannot overturn it.
+
+`GetTask` on a gate id from an approver returns the **approver view**: the gate Task plus `requesterClientId`, the
+hold reason, `matchedRules`, and a truncated `request` when `includeRequest` is true. The caller's own `GetTask`
+returns the caller view. Any other caller gets `TASK_NOT_FOUND`.
 
 ## States and continuation
 
 `Pending -> Approved | Rejected | Canceled | Expired`; `Approved -> Consumed`. Expiry is lazy (evaluated on
 access). The record outlives its approval window by 86400 s for audit and idempotent reads.
 
-A follow-up send with `message.taskId` = gate id:
+A follow-up send with `message.taskId` = gate id (continuation, not a decision):
 
 | State | Result |
 | --- | --- |
-| Pending | `input-required` Task again |
-| Rejected, Canceled | `APPROVAL_REJECTED` |
-| Expired | `APPROVAL_TIMED_OUT`, or forward the original request when `timeoutAction: allow` |
+| Pending | gate Task, `TASK_STATE_INPUT_REQUIRED` (not an error) |
+| Rejected | gate Task, `TASK_STATE_REJECTED` (not an error) |
+| Canceled | gate Task, `TASK_STATE_CANCELED` (not an error) |
+| Expired, `timeoutAction: deny` | `APPROVAL_TIMED_OUT` |
+| Expired, `timeoutAction: allow` | CAS to Consumed, then forward the stored original body (audit `forwarded_on_timeout`) |
 | Consumed | `APPROVAL_ALREADY_USED` |
-| Approved | CAS to Consumed, then forward the stored original body with the current request's JSON-RPC `id` |
+| Approved | CAS to Consumed, then forward the stored original body with the current request's JSON-RPC `id` (audit `forwarded`) |
 
-The caller principal (hash of `principalHeader`), operation, wire binding and canonical route path (tenant
-prefix included) must equal the stored ones (operation, binding or route mismatch: `INVALID_REQUEST`, approval
-not consumed; principal mismatch or unknown id: `TASK_NOT_FOUND`).
-Storage errors fail closed (`APPROVAL_STORE_UNAVAILABLE`).
+Before any of the above, the caller must match the stored record. Principal mismatch or unknown id:
+`TASK_NOT_FOUND`. Operation, wire binding or canonical route path mismatch: `INVALID_REQUEST`, and the approval is
+not consumed. A principal mismatch and an unknown id return the same `TASK_NOT_FOUND`, so a caller cannot probe for
+other callers' gates.
 
-`GetTask` on a gate id returns the gate Task for the caller. `CancelTask` on a gate id sets Canceled
-(idempotent; `TASK_NOT_CANCELLABLE` once terminal). `SubscribeToTask` on a gate id is `UNSUPPORTED_OPERATION`.
+Storage errors fail closed (`APPROVAL_STORE_UNAVAILABLE`), and the stored body is never forwarded on a storage
+failure.
+
+`CancelTask` on a gate id: Pending or Approved becomes Canceled (audit `canceled`). Canceled is idempotent. Rejected,
+Expired and Consumed gates return `TASK_NOT_CANCELLABLE` (409). A canceled gate cannot be approved afterwards
+(`APPROVAL_ALREADY_DECIDED`).
+
+`SubscribeToTask` on a gate id is `UNSUPPORTED_OPERATION` (400).
 
 ## Storage
 
-`remote` (default) shares state across replicas and needs shared storage on the gateway; `local` is
+`remote` (default) shares state across replicas and needs a Redis-backed store on the gateway; `local` is
 single-replica only. `encryptStoredBody` only requests at-rest encryption; see the README for what honours it.
 Approved requests are stored in full while pending, so the stored data is as sensitive as the request.
+
+The stored record includes the submitter's `client_id`. Records written by 1.x do not decode under 2.0.0.
 
 ## Audit
 
 If `auditSink` is set, one JSON event per decision: `event`, `timestamp`, `approvalId`, `method`,
-`transport`, `principal` (hash), `matchedRules`, `reasons`, `approver`. Sink failures are logged and never
-affect the request.
+`transport`, `principal` (hash), `matchedRules`, `reasons`, `approver`. Events: `allowed`, `blocked`, `escalated`,
+`approved`, `rejected`, `canceled`, `forwarded`, `forwarded_on_timeout`. Sink failures are logged and never affect
+the request.
 
 ## Known gaps
 
@@ -128,6 +199,13 @@ affect the request.
   name would not be gated for sends. The service name is the A2A v1 proto's; this has not been checked against a
   real gRPC agent.
 - Caller-facing errors are generic (`blocked by policy`, `Human approval required ...`). Rule names and judge
-  reasons go to the audit sink and the approver only, so an operator who needs the reason to reach the caller
-  must read it from the audit trail.
-- The OpenAI and Gemini Decisions request and reply shapes were checked against the live APIs on 2026-12-21 with the policy's own request bodies (unit tests replay those replies). Live smoke checks for the rest of the flow are not in CI.
+  reasons go to the audit sink and the approver's view only, so an operator who needs the reason to reach the
+  caller must read it from the audit trail.
+- Approver identity depends on the upstream authentication policy. The gate does not verify approvers itself.
+  If the upstream policy is missing or misconfigured, decisions are refused (fail closed), but the gate cannot
+  tell that apart from a wrong approver list.
+- Live A2D checks at 2.0.0 (approve, resume-once, reject, self-approval, non-approver) are not yet run; the
+  live-judge checks need provider keys.
+- The OpenAI and Gemini Decisions request and reply shapes were checked against the live APIs on 2026-12-21 with the
+  policy's own request bodies (unit tests replay those replies). Live smoke checks for the rest of the flow are not
+  in CI.

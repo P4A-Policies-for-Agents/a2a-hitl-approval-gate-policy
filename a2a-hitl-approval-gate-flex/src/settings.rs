@@ -10,7 +10,6 @@ use crate::judge::{self, JudgeSettings, Provider, Question};
 use crate::rules::{self, CompiledRule, Severity};
 
 pub const MIN_APPROVAL_TTL_SECS: u64 = 30;
-pub const MIN_CALLBACK_SECRET_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -27,13 +26,14 @@ pub enum TimeoutAction {
 
 #[derive(Clone, Debug)]
 pub struct ApprovalSettings {
+    /// Approval-channel path, used only when an `approvalChannel` is configured.
     pub path: String,
     pub timeout_ms: u64,
-    pub callback_path: String,
-    pub callback_secret: String,
     pub ttl_secs: u64,
     pub include_request: bool,
     pub timeout_action: TimeoutAction,
+    /// Client ids (or principals) allowed to decide gate tasks. Never empty.
+    pub approvers: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,39 +95,38 @@ impl Settings {
             (_, Some(j)) => Some(Self::judge_settings(j)?),
         };
 
-        let ac = &c.approval_channel;
-        if ac.service.is_none() {
-            return Err("approvalChannel.service is required".into());
+        let approvers: Vec<String> = c
+            .approvers
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        if approvers.is_empty() {
+            return Err("approvers must list at least one client id or principal".into());
         }
-        if ac.callback_secret.len() < MIN_CALLBACK_SECRET_BYTES {
-            return Err(format!(
-                "approvalChannel.callbackSecret must be at least {} bytes",
-                MIN_CALLBACK_SECRET_BYTES
-            ));
+        if let Some(ac) = &c.approval_channel {
+            if ac.service.is_none() {
+                return Err(
+                    "approvalChannel.service is required when approvalChannel is set".into(),
+                );
+            }
         }
-        let callback_path = norm_path(
-            ac.callback_path.as_deref().unwrap_or(""),
-            "/a2a-hitl/decision",
-        )
-        .trim_end_matches('/')
-        .to_string();
-        if callback_path.is_empty() {
-            // "/" would make every request path a callback; refuse rather than shadow the API.
-            return Err("approvalChannel.callbackPath must name a sub-path, not '/'".into());
-        }
-        let timeout_action = match ac.timeout_action.as_deref().unwrap_or("deny") {
+        let timeout_action = match c.timeout_action.as_deref().unwrap_or("deny") {
             "deny" => TimeoutAction::Deny,
             "allow" => TimeoutAction::Allow,
             other => return Err(format!("unknown timeoutAction '{}'", other)),
         };
+        let channel = c.approval_channel.as_ref();
         let approval = ApprovalSettings {
-            path: norm_path(ac.path.as_deref().unwrap_or("/"), "/"),
-            timeout_ms: positive(ac.timeout_ms, 5000, 1),
-            callback_path,
-            callback_secret: ac.callback_secret.clone(),
-            ttl_secs: positive(ac.approval_ttl_seconds, 3600, MIN_APPROVAL_TTL_SECS),
-            include_request: ac.include_request.unwrap_or(true),
+            path: norm_path(
+                channel.and_then(|ac| ac.path.as_deref()).unwrap_or("/"),
+                "/",
+            ),
+            timeout_ms: positive(channel.and_then(|ac| ac.timeout_ms), 5000, 1),
+            ttl_secs: positive(c.approval_ttl_seconds, 3600, MIN_APPROVAL_TTL_SECS),
+            include_request: c.include_request.unwrap_or(true),
             timeout_action,
+            approvers,
         };
 
         let storage = match &c.storage {

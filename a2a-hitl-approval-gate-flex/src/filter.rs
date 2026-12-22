@@ -1,6 +1,10 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
 
-//! Request filter: callback endpoint, gate-task operations, continuation and evaluation.
+//! Request filter: gate-task operations, approver decisions, continuation and evaluation.
+//!
+//! Everything the gate does is expressed in A2A v1.0: a held request answers with a
+//! `TASK_STATE_INPUT_REQUIRED` task, an approver decides with a `SendMessage` that names the gate
+//! task and carries a data part, and the caller resumes with a follow-up message on the same task.
 
 use crate::a2a::{self, Classified, Fail, Op, Wire};
 use crate::approval::{self, AuditEvent, Decision, Notice};
@@ -10,6 +14,7 @@ use crate::rules::{self, Severity};
 use crate::settings::{Mode, Settings, TimeoutAction};
 use crate::store::{self, HitlStore, Record, State, StoreError, Updated, Write};
 use crate::time::now_unix_secs;
+use pdk::authentication::{Authentication, AuthenticationHandler};
 use pdk::data_storage::DataStorage;
 use pdk::hl::*;
 use pdk::logger;
@@ -47,10 +52,67 @@ fn json_headers() -> Vec<(String, String)> {
     vec![("content-type".to_string(), "application/json".to_string())]
 }
 
-fn json_ok(status: u32, body: &Value) -> Response {
-    Response::new(status)
-        .with_headers(json_headers())
-        .with_body(serde_json::to_vec(body).unwrap_or_default())
+// ── parties ─────────────────────────────────────────────────────────────────────────────────
+
+/// A party seen by the gate: the principal-header fingerprint (which binds continuations) and the
+/// identity an upstream authentication policy attached to the request.
+///
+/// The identity is only as trustworthy as that policy. The gate never reads credentials itself,
+/// so an approver is recognised by the `client_id` (or principal) an authentication policy set
+/// upstream of this policy.
+struct Party {
+    /// SHA-256 fingerprint of the principal-header value (`anon` when absent).
+    principal: String,
+    /// True when the principal header was present; distinguishes a real credential from `anon`.
+    credential: bool,
+    client_id: Option<String>,
+    /// Authentication principal. May be a raw credential: never logged or echoed.
+    auth_principal: Option<String>,
+}
+
+impl Party {
+    fn new(principal_raw: Option<&str>, authentication: &Authentication) -> Party {
+        let present = |s: Option<String>| s.filter(|v| !v.trim().is_empty());
+        let (client_id, auth_principal) = match authentication.authentication() {
+            Some(a) => (present(a.client_id), present(a.principal)),
+            None => (None, None),
+        };
+        Party {
+            principal: store::principal_fingerprint(principal_raw),
+            credential: principal_raw.is_some_and(|v| !v.trim().is_empty()),
+            client_id,
+            auth_principal,
+        }
+    }
+}
+
+/// Whether `party` is on the approvers list. The entry matches the client id or the principal.
+/// The label recorded for the decision is the client id, else a fingerprint of the principal.
+fn approver_label(settings: &Settings, party: &Party) -> Option<String> {
+    let listed = settings.approval.approvers.iter().any(|entry| {
+        party.client_id.as_deref() == Some(entry.as_str())
+            || party.auth_principal.as_deref() == Some(entry.as_str())
+    });
+    if !listed {
+        return None;
+    }
+    Some(match &party.client_id {
+        Some(id) => id.clone(),
+        None => format!(
+            "principal:{}",
+            store::principal_fingerprint(party.auth_principal.as_deref())
+        ),
+    })
+}
+
+/// True when `party` is the party that submitted the held request, by credential or by client
+/// id. An approver may never decide a request they submitted.
+fn same_party(rec: &Record, party: &Party) -> bool {
+    (party.credential && rec.principal == party.principal)
+        || party
+            .client_id
+            .as_deref()
+            .is_some_and(|c| c == rec.caller_client_id)
 }
 
 // ── audit ───────────────────────────────────────────────────────────────────────────────────
@@ -97,7 +159,9 @@ async fn audit(http: &HttpClient, config: &Config, settings: &Settings, a: Audit
 
 // ── gate task rendering ─────────────────────────────────────────────────────────────────────
 
-fn gate_task(rec: &Record) -> Value {
+/// The gate task as A2A v1.0 Task JSON. `approver_view` carries the approver-only metadata
+/// (why the request was held, and a preview of it); callers never receive it.
+fn gate_task(rec: &Record, approver_view: Option<Value>) -> Value {
     let (state, text, ts) = match rec.state {
         State::Pending => (
             "TASK_STATE_INPUT_REQUIRED",
@@ -115,7 +179,30 @@ fn gate_task(rec: &Record) -> Value {
         State::Canceled => ("TASK_STATE_CANCELED", "Canceled by the caller.".to_string(), rec.decided_at.max(rec.created_at)),
         State::Consumed => ("TASK_STATE_COMPLETED", "Approved and forwarded.".to_string(), rec.decided_at.max(rec.created_at)),
     };
-    a2a::task_json(&rec.approval_id, &rec.context_id, state, &text, ts)
+    a2a::task_json(
+        &rec.approval_id,
+        &rec.context_id,
+        state,
+        &text,
+        ts,
+        approver_view,
+    )
+}
+
+/// The approver's view of a gate task: the caller view plus the reason and a request preview.
+fn approver_view(rec: &Record, settings: &Settings) -> Value {
+    let mut view = approval::approver_preview(
+        &rec.op,
+        if rec.rpc { "jsonrpc" } else { "http+json" },
+        &rec.reason,
+        &rec.matched,
+        settings
+            .approval
+            .include_request
+            .then_some(rec.body.as_slice()),
+    );
+    view["requesterClientId"] = json!(rec.caller_client_id);
+    view
 }
 
 fn task_reply(wire: &Wire, op: Op, task: Value) -> Response {
@@ -130,11 +217,19 @@ fn store_fail(wire: &Wire, e: &StoreError) -> Response {
     a2a::error_response(wire, Fail::StoreUnavailable, "approval store unavailable")
 }
 
+fn channel_service(config: &Config) -> Option<&Service> {
+    config
+        .approval_channel
+        .as_ref()
+        .and_then(|c| c.service.as_ref())
+}
+
 // ── entry ───────────────────────────────────────────────────────────────────────────────────
 
 pub async fn request_filter<S: DataStorage>(
     request_state: RequestState,
     http: HttpClient,
+    authentication: Authentication,
     config: &Config,
     settings: &Settings,
     storage: &S,
@@ -145,27 +240,13 @@ pub async fn request_filter<S: DataStorage>(
     let path = state.handler().header(":path").unwrap_or_default();
     let content_type = state.handler().header("content-type").unwrap_or_default();
     let principal_raw = state.handler().header(&settings.principal_header);
-    let authorization = state.handler().header("authorization");
-    let principal = store::principal_fingerprint(principal_raw.as_deref());
+    let party = Party::new(principal_raw.as_deref(), &authentication);
     // Canonical path (decoded, dot-segments resolved): used for routing and for route binding.
     let route = a2a::normalize_path(&path);
 
     let hitl = HitlStore::new(storage);
 
-    // 1. Approval callback endpoint.
-    if let Some(id) = route
-        .strip_prefix(settings.approval.callback_path.as_str())
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        if method != "POST" {
-            return Flow::Break(json_ok(405, &json!({"error": "method not allowed"})));
-        }
-        let resp =
-            handle_callback(&hitl, &http, config, settings, id, authorization.as_deref()).await;
-        return Flow::Break(resp);
-    }
-
-    // 2. Classify.
+    // 1. Classify.
     let body = if state.contains_body() {
         state.handler().body()
     } else {
@@ -203,14 +284,12 @@ pub async fn request_filter<S: DataStorage>(
     };
     let now = now_unix_secs();
 
-    // 3. Task operations addressed to a gate task are answered locally.
+    // 2. Task operations addressed to a gate task are answered locally.
     if !op.is_send() {
         return match task_id {
             Some(id) if a2a::is_gate_id(&id) => Flow::Break(
-                handle_gate_task_op(
-                    &hitl, &http, config, settings, &wire, op, &id, &principal, now,
-                )
-                .await,
+                handle_gate_task_op(&hitl, &http, config, settings, &wire, op, &id, &party, now)
+                    .await,
             ),
             _ => Flow::Continue(()),
         };
@@ -224,10 +303,23 @@ pub async fn request_filter<S: DataStorage>(
         ));
     }
 
-    // 4. Continuation of a gate task.
+    // 3. A message that names a gate task and carries a decision is an approver's decision.
+    //    It is never forwarded: the approver's message is answered by the gate itself.
+    if let Some(id) = a2a::message_task_id(&params).filter(|id| a2a::is_gate_id(id)) {
+        if let Some(decision) = a2a::message_decision(&params) {
+            return Flow::Break(
+                handle_decision(
+                    &hitl, &http, config, settings, &wire, op, &id, &decision, &party, now,
+                )
+                .await,
+            );
+        }
+    }
+
+    // 4. Continuation of a gate task by the caller.
     if let Some(id) = a2a::message_task_id(&params).filter(|id| a2a::is_gate_id(id)) {
         return match handle_continuation(
-            &hitl, &http, config, settings, &wire, op, &id, &route, &principal, now,
+            &hitl, &http, config, settings, &wire, op, &id, &route, &party, now,
         )
         .await
         {
@@ -257,7 +349,7 @@ pub async fn request_filter<S: DataStorage>(
             op,
             params: &params,
             body: &body,
-            principal: &principal,
+            principal: &party.principal,
         },
     )
     .await;
@@ -272,7 +364,7 @@ pub async fn request_filter<S: DataStorage>(
                     approval_id: None,
                     method: op.name(),
                     transport: wire.label(),
-                    principal: &principal,
+                    principal: &party.principal,
                     matched: &verdict.matched,
                     reasons: &verdict.judge_reasons,
                     approver: None,
@@ -291,7 +383,7 @@ pub async fn request_filter<S: DataStorage>(
                     approval_id: None,
                     method: op.name(),
                     transport: wire.label(),
-                    principal: &principal,
+                    principal: &party.principal,
                     matched: &verdict.matched,
                     reasons: &verdict.judge_reasons,
                     approver: None,
@@ -308,7 +400,7 @@ pub async fn request_filter<S: DataStorage>(
         }
         Severity::Escalate => Flow::Break(
             escalate(
-                &hitl, &http, config, settings, &wire, op, &params, &body, &route, &principal, now,
+                &hitl, &http, config, settings, &wire, op, &params, &body, &route, &party, now,
                 &verdict,
             )
             .await,
@@ -495,7 +587,7 @@ async fn escalate<S: DataStorage>(
     params: &Value,
     body: &[u8],
     route: &str,
-    principal: &str,
+    party: &Party,
     now: u64,
     verdict: &Verdict,
 ) -> Response {
@@ -505,7 +597,8 @@ async fn escalate<S: DataStorage>(
     let record = Record {
         approval_id: id.clone(),
         context_id: context_id.clone(),
-        principal: principal.to_string(),
+        principal: party.principal.clone(),
+        caller_client_id: party.client_id.clone().unwrap_or_default(),
         op: op.name().to_string(),
         rpc: matches!(wire, Wire::Rpc(_)),
         body: body.to_vec(),
@@ -522,22 +615,22 @@ async fn escalate<S: DataStorage>(
         return store_fail(wire, &e);
     }
 
-    let notice = Notice {
-        approval_id: &id,
-        context_id: &context_id,
-        principal,
-        method: op.name(),
-        transport: wire.label(),
-        reason: &reason,
-        matched: &verdict.matched,
-        judge_reasons: &verdict.judge_reasons,
-        expires_at: record.expires_at,
-        callback_path: &settings.approval.callback_path,
-        request: settings.approval.include_request.then_some(body),
-    };
-    let payload = approval::notification_body(&notice);
-    let delivered = match config.approval_channel.service.as_ref() {
-        Some(svc) => match post_json(
+    // Out-of-band notification is optional and not part of A2A. When it is configured and fails,
+    // the request fails closed: nobody was told, so the record must not stay pending.
+    if let (Some(svc), Some(_)) = (channel_service(config), config.approval_channel.as_ref()) {
+        let payload = approval::notification_body(&Notice {
+            approval_id: &id,
+            context_id: &context_id,
+            principal: &party.principal,
+            method: op.name(),
+            transport: wire.label(),
+            reason: &reason,
+            matched: &verdict.matched,
+            judge_reasons: &verdict.judge_reasons,
+            expires_at: record.expires_at,
+            request: settings.approval.include_request.then_some(body),
+        });
+        let delivered = match post_json(
             http,
             svc,
             &settings.approval.path,
@@ -556,24 +649,22 @@ async fn escalate<S: DataStorage>(
                 logger::warn!("[a2a-hitl] approval channel call failed: {}", e);
                 false
             }
-        },
-        None => false,
-    };
-    if !delivered {
-        // Nobody can ever approve this; do not leave a pending record behind.
-        let _ = hitl
-            .update(&id, now, |r| {
-                r.state = State::Rejected;
-                r.reason = "approval channel unavailable".into();
-                r.decided_at = now;
-                Write::Save
-            })
-            .await;
-        return a2a::error_response(
-            wire,
-            Fail::ChannelUnavailable,
-            "could not reach the approval channel",
-        );
+        };
+        if !delivered {
+            let _ = hitl
+                .update(&id, now, |r| {
+                    r.state = State::Rejected;
+                    r.reason = "approval channel unavailable".into();
+                    r.decided_at = now;
+                    Write::Save
+                })
+                .await;
+            return a2a::error_response(
+                wire,
+                Fail::ChannelUnavailable,
+                "could not reach the approval channel",
+            );
+        }
     }
 
     audit(
@@ -585,14 +676,117 @@ async fn escalate<S: DataStorage>(
             approval_id: Some(&id),
             method: op.name(),
             transport: wire.label(),
-            principal,
+            principal: &party.principal,
             matched: &verdict.matched,
             reasons: &verdict.judge_reasons,
             approver: None,
         },
     )
     .await;
-    task_reply(wire, op, gate_task(&record))
+    task_reply(wire, op, gate_task(&record, None))
+}
+
+// ── approver decisions ──────────────────────────────────────────────────────────────────────
+
+/// An approver's `SendMessage` naming a gate task and carrying a decision. Order of checks:
+/// allow-list first (so a non-approver learns nothing about the gate task), then the decision
+/// value, then the task, then the self-approval rule. The decision is recorded with a CAS, so
+/// concurrent replicas agree on a single outcome.
+#[allow(clippy::too_many_arguments)]
+async fn handle_decision<S: DataStorage>(
+    hitl: &HitlStore<'_, S>,
+    http: &HttpClient,
+    config: &Config,
+    settings: &Settings,
+    wire: &Wire,
+    op: Op,
+    id: &str,
+    decision: &Value,
+    party: &Party,
+    now: u64,
+) -> Response {
+    let Some(label) = approver_label(settings, party) else {
+        return a2a::error_response(
+            wire,
+            Fail::NotAnApprover,
+            "caller is not on the approvers list",
+        );
+    };
+    let Some(decision) = Decision::parse(decision) else {
+        return a2a::error_response(
+            wire,
+            Fail::InvalidRequest,
+            "decision must be \"approve\" or \"reject\"",
+        );
+    };
+    let rec = match hitl.get(id, now).await {
+        Err(e) => return store_fail(wire, &e),
+        Ok(None) => return a2a::error_response(wire, Fail::TaskNotFound, "task not found"),
+        Ok(Some(r)) => r,
+    };
+    if same_party(&rec, party) {
+        return a2a::error_response(
+            wire,
+            Fail::SelfApproval,
+            "an approver cannot decide a request they submitted",
+        );
+    }
+    let want = match decision {
+        Decision::Approve => State::Approved,
+        Decision::Reject => State::Rejected,
+    };
+    let out = hitl
+        .update(id, now, |r| {
+            if r.state == State::Pending {
+                r.state = want;
+                r.approver = label.clone();
+                r.decided_at = now;
+                if want == State::Rejected {
+                    r.reason = "rejected by approver".into();
+                }
+                Write::Save
+            } else {
+                Write::Skip
+            }
+        })
+        .await;
+    match out {
+        Err(e) => store_fail(wire, &e),
+        Ok(Updated::NotFound) => a2a::error_response(wire, Fail::TaskNotFound, "task not found"),
+        Ok(Updated::Saved(r)) => {
+            audit(
+                http,
+                config,
+                settings,
+                Audit {
+                    event: if want == State::Approved {
+                        "approved"
+                    } else {
+                        "rejected"
+                    },
+                    approval_id: Some(id),
+                    method: &r.op,
+                    transport: wire.label(),
+                    principal: &r.principal,
+                    matched: &r.matched,
+                    reasons: &[],
+                    approver: Some(&r.approver),
+                },
+            )
+            .await;
+            task_reply(wire, op, gate_task(&r, None))
+        }
+        // The same decision again (retry or a second approver agreeing): answer with the task.
+        Ok(Updated::Unchanged(r)) if r.state == want => task_reply(wire, op, gate_task(&r, None)),
+        Ok(Updated::Unchanged(r)) if r.state == State::Expired => {
+            a2a::error_response(wire, Fail::ApprovalTimedOut, "approval timed out")
+        }
+        Ok(Updated::Unchanged(r)) => a2a::error_response(
+            wire,
+            Fail::AlreadyDecided,
+            &format!("task already decided: {}", r.state.label()),
+        ),
+    }
 }
 
 // ── continuation ────────────────────────────────────────────────────────────────────────────
@@ -613,13 +807,13 @@ async fn handle_continuation<S: DataStorage>(
     op: Op,
     id: &str,
     route: &str,
-    principal: &str,
+    party: &Party,
     now: u64,
 ) -> Continuation {
     let allow_on_timeout = settings.approval.timeout_action == TimeoutAction::Allow;
     let outcome = hitl
         .update(id, now, |r| {
-            if r.principal != principal
+            if r.principal != party.principal
                 || r.op != op.name()
                 || r.rpc != matches!(wire, Wire::Rpc(_))
                 || r.path != route
@@ -655,7 +849,7 @@ async fn handle_continuation<S: DataStorage>(
         Ok(Updated::Saved(r)) => (r, true),
         Ok(Updated::Unchanged(r)) => (r, false),
     };
-    if rec.principal != principal {
+    if rec.principal != party.principal {
         return Continuation::Respond(a2a::error_response(
             wire,
             Fail::TaskNotFound,
@@ -691,7 +885,7 @@ async fn handle_continuation<S: DataStorage>(
                 approval_id: Some(id),
                 method: &method,
                 transport: wire.label(),
-                principal,
+                principal: &party.principal,
                 matched: &rec.matched,
                 reasons: &[],
                 approver: Some(&rec.approver),
@@ -701,9 +895,10 @@ async fn handle_continuation<S: DataStorage>(
         return Continuation::Forward(rec);
     }
     Continuation::Respond(match rec.state {
-        State::Pending => task_reply(wire, op, gate_task(&rec)),
-        State::Rejected | State::Canceled => {
-            a2a::error_response(wire, Fail::ApprovalRejected, "approval was not granted")
+        // Rejected and canceled tasks answer with their terminal Task, not an error: the caller
+        // reads the state the same way it reads any A2A task.
+        State::Pending | State::Rejected | State::Canceled => {
+            task_reply(wire, op, gate_task(&rec, None))
         }
         State::Expired => a2a::error_response(wire, Fail::ApprovalTimedOut, "approval timed out"),
         State::Consumed => {
@@ -729,19 +924,29 @@ async fn handle_gate_task_op<S: DataStorage>(
     wire: &Wire,
     op: Op,
     id: &str,
-    principal: &str,
+    party: &Party,
     now: u64,
 ) -> Response {
     let rec = match hitl.get(id, now).await {
         Err(e) => return store_fail(wire, &e),
         Ok(None) => return a2a::error_response(wire, Fail::TaskNotFound, "task not found"),
-        Ok(Some(r)) if r.principal != principal => {
-            return a2a::error_response(wire, Fail::TaskNotFound, "task not found")
-        }
         Ok(Some(r)) => r,
     };
+    if rec.principal != party.principal {
+        // Approvers other than the requester may read the gate task, including the preview, so
+        // they can decide it. Everyone else gets the same answer as for an unknown task id.
+        let approver = approver_label(settings, party).is_some() && !same_party(&rec, party);
+        if !(approver && matches!(op, Op::GetTask)) {
+            return a2a::error_response(wire, Fail::TaskNotFound, "task not found");
+        }
+        return a2a::task_response(
+            wire,
+            op,
+            gate_task(&rec, Some(approver_view(&rec, settings))),
+        );
+    }
     match op {
-        Op::GetTask => a2a::task_response(wire, op, gate_task(&rec)),
+        Op::GetTask => a2a::task_response(wire, op, gate_task(&rec, None)),
         Op::Subscribe => a2a::error_response(
             wire,
             Fail::Unsupported,
@@ -775,17 +980,17 @@ async fn handle_gate_task_op<S: DataStorage>(
                             approval_id: Some(id),
                             method: op.name(),
                             transport: wire.label(),
-                            principal,
+                            principal: &party.principal,
                             matched: &r.matched,
                             reasons: &[],
                             approver: None,
                         },
                     )
                     .await;
-                    a2a::task_response(wire, op, gate_task(&r))
+                    a2a::task_response(wire, op, gate_task(&r, None))
                 }
                 Ok(Updated::Unchanged(r)) if r.state == State::Canceled => {
-                    a2a::task_response(wire, op, gate_task(&r))
+                    a2a::task_response(wire, op, gate_task(&r, None))
                 }
                 Ok(Updated::Unchanged(_)) => a2a::error_response(
                     wire,
@@ -796,91 +1001,5 @@ async fn handle_gate_task_op<S: DataStorage>(
         }
         // Send operations never reach here.
         _ => a2a::error_response(wire, Fail::InvalidRequest, "unsupported operation"),
-    }
-}
-
-// ── approval callback ───────────────────────────────────────────────────────────────────────
-
-fn callback_reply(status: u32, state: Option<&str>, message: &str) -> Response {
-    json_ok(status, &json!({ "state": state, "message": message }))
-}
-
-async fn handle_callback<S: DataStorage>(
-    hitl: &HitlStore<'_, S>,
-    http: &HttpClient,
-    config: &Config,
-    settings: &Settings,
-    id: &str,
-    authorization: Option<&str>,
-) -> Response {
-    let now = now_unix_secs();
-    let verified =
-        match approval::verify_callback(&settings.approval.callback_secret, authorization, id, now)
-        {
-            Ok(v) => v,
-            Err(e) => {
-                logger::warn!("[a2a-hitl] callback rejected: {}", e);
-                return callback_reply(401, None, "invalid or missing callback token");
-            }
-        };
-    let want = match verified.decision {
-        Decision::Approve => State::Approved,
-        Decision::Reject => State::Rejected,
-    };
-    let out = hitl
-        .update(id, now, |r| {
-            if r.state == State::Pending {
-                r.state = want;
-                r.approver = verified.approver.clone();
-                r.decided_at = now;
-                if want == State::Rejected {
-                    r.reason = "rejected by approver".into();
-                }
-                Write::Save
-            } else {
-                Write::Skip
-            }
-        })
-        .await;
-    match out {
-        Err(e) => {
-            logger::error!("[a2a-hitl] callback storage error: {:?}", e);
-            callback_reply(503, None, "approval store unavailable")
-        }
-        Ok(Updated::NotFound) => callback_reply(404, None, "unknown approval"),
-        Ok(Updated::Saved(r)) => {
-            audit(
-                http,
-                config,
-                settings,
-                Audit {
-                    event: if want == State::Approved {
-                        "approved"
-                    } else {
-                        "rejected"
-                    },
-                    approval_id: Some(id),
-                    method: &r.op,
-                    transport: if r.rpc { "jsonrpc" } else { "http+json" },
-                    principal: &r.principal,
-                    matched: &r.matched,
-                    reasons: &[],
-                    approver: Some(&r.approver),
-                },
-            )
-            .await;
-            callback_reply(200, Some(r.state.label()), "decision recorded")
-        }
-        Ok(Updated::Unchanged(r)) if r.state == want => {
-            callback_reply(200, Some(r.state.label()), "decision already recorded")
-        }
-        Ok(Updated::Unchanged(r)) if r.state == State::Expired => {
-            callback_reply(410, Some(r.state.label()), "approval expired")
-        }
-        Ok(Updated::Unchanged(r)) => callback_reply(
-            409,
-            Some(r.state.label()),
-            "approval already decided differently",
-        ),
     }
 }

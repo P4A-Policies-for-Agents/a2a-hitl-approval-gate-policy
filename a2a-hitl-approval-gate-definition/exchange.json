@@ -2,7 +2,7 @@
   "main": "gcl.yaml",
   "groupId": "00000000-0000-0000-0000-000000000000",
   "assetId": "a2a-hitl-approval-gate",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "name": "A2A HITL Approval Gate",
-  "description": "A2A v1.0 human-in-the-loop gate: rules and an LLM judge suspend risky SendMessage calls as input-required until a signed approval."
+  "description": "A2A v1.0 human-in-the-loop gate: rules and an LLM judge hold risky SendMessage calls as input-required until an approver decides in-band."
 }
