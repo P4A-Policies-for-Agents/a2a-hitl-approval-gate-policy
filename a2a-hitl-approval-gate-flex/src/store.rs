@@ -222,10 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn record_roundtrips_through_bincode() {
+    fn record_roundtrips_through_json() {
         let r = rec("hitl-1", 200);
-        let bytes = bincode::serialize(&r).unwrap();
-        let back: Record = bincode::deserialize(&bytes).unwrap();
+        let bytes = serde_json::to_vec(&r).unwrap();
+        let back: Record = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(r, back);
     }
 

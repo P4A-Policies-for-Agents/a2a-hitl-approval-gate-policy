@@ -46,7 +46,7 @@ impl DataStorage for MockStorage {
         item: &T,
     ) -> Result<(), DataStorageError> {
         let bytes =
-            bincode::serialize(item).map_err(|e| DataStorageError::Unexpected(e.to_string()))?;
+            serde_json::to_vec(item).map_err(|e| DataStorageError::Unexpected(e.to_string()))?;
         let mut map = self
             .data
             .lock()
@@ -89,7 +89,7 @@ impl DataStorage for MockStorage {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match map.get(key) {
                 Some((bytes, v)) => {
-                    let item: T = bincode::deserialize(bytes)
+                    let item: T = serde_json::from_slice(bytes)
                         .map_err(|e| DataStorageError::Unexpected(e.to_string()))?;
                     Some((item, v.to_string()))
                 }

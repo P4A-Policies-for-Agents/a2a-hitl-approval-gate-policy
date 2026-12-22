@@ -31,7 +31,6 @@ pdk-test = { version = "1.11.0" }
 httpmock = "0.6"
 reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
-bincode = "1"
 
 [profile.release]
 lto = true
