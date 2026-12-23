@@ -206,8 +206,9 @@ the request.
 - Approver identity depends on the upstream authentication policy. The gate does not verify approvers itself.
   If the upstream policy is missing or misconfigured, decisions are refused (fail closed), but the gate cannot
   tell that apart from a wrong approver list.
-- Live A2D checks at 2.1.0 (approve, resume-once, reject, self-approval, non-approver) are not yet run; the
-  live-judge checks need provider keys.
+- Live checks at 2.1.x (approve, resume-once, replay refusal, reject, self-approval, non-approver, foreign-client
+  resume, legacy v0.3) were run against a gateway on `storage.mode: remote` behind client-id-enforcement on
+  2026-12-22 and behaved as specified. The live-judge path ran with the OpenAI judge only.
 - The OpenAI and Gemini Decisions request and reply shapes were checked against the live APIs on 2026-12-21 with the
   policy's own request bodies (unit tests replay those replies). Live smoke checks for the rest of the flow are not
   in CI.

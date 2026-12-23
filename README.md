@@ -98,6 +98,13 @@ storage:
   mode: remote
 ```
 
+### Upgrading from 2.1.x
+
+Version 2.2.0 changes no behaviour, configuration, or stored-record shape. It records the live check of 2.1.x on
+a gateway with `storage.mode: remote` (gossip-replicated storage). On `local` storage the same check showed
+intermittent `TASK_NOT_FOUND` on task-bound calls, because `local` is per-replica; on `remote` every call succeeded
+on the first try. Keep `remote` for any deployment with more than one replica.
+
 ### Upgrading from 2.0.0
 
 Version 2.1.0 lets a listed client decide its own held request. The 2.0.0 refusal (`SELF_APPROVAL_REFUSED`)
