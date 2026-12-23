@@ -4,7 +4,9 @@
 //!
 //! Classifies A2A `SendMessage` / `SendStreamingMessage` requests (rules and/or an LLM judge),
 //! lets safe ones through, blocks clearly bad ones, and parks risky ones as an input-required
-//! gate task until a human decision arrives on a signed callback.
+//! gate task. An approver on the configured `approvers` list decides by sending an A2A message
+//! that names the gate task and carries a decision; the caller then resumes on the same task.
+//! Only A2A v1.0 is defined here: nothing outside A2A (callbacks, tokens) is part of the gate.
 
 mod a2a;
 mod approval;
@@ -38,8 +40,8 @@ async fn run<S: DataStorage>(
     settings: &Settings,
     storage: S,
 ) -> Result<()> {
-    let filter = on_request(|rs, http_client| {
-        filter::request_filter(rs, http_client, config, settings, &storage)
+    let filter = on_request(|rs, http_client, authentication| {
+        filter::request_filter(rs, http_client, authentication, config, settings, &storage)
     });
     launcher.launch(filter).await?;
     Ok(())
@@ -51,7 +53,7 @@ async fn configure(
     Configuration(bytes): Configuration,
     store_builder: DataStorageBuilder,
 ) -> Result<()> {
-    // Never echo the raw bytes: they carry the callback secret and judge API key.
+    // Never echo the raw bytes: they carry the judge API key.
     let config: Config = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("Failed to parse policy configuration: {}", e))?;
     let settings = Settings::from_config(&config)

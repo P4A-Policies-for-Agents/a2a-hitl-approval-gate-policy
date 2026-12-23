@@ -14,7 +14,7 @@ spec:
             destinationPath: /anything/echo/
   policies:
     - policyRef:
-        name: a2a-hitl-approval-gate-flex-v1-0 # This value will be overriden during 'make run' execution
+        name: a2a-hitl-approval-gate-flex-v2-1 # This value will be overriden during 'make run' execution
         namespace: default
       config:
         mode: rules
@@ -27,12 +27,13 @@ spec:
             path: message.parts[*].text
             pattern: "(?i)drop\\s+table"
             verdict: block
+        # Approvers are recognised by the client id an upstream authentication policy sets. The
+        # playground has none, so no request can act as an approver; see the README.
+        approvers:
+          - playground-approver
+        approvalTtlSeconds: 600
         approvalChannel:
           service: http://backend
           path: /anything/approval-request
-          callbackPath: /a2a-hitl/decision
-          # Playground-only secret. Use a long random value and a secret store in real deployments.
-          callbackSecret: playground-only-secret-change-me-0123456789
-          approvalTtlSeconds: 600
         storage:
           mode: local

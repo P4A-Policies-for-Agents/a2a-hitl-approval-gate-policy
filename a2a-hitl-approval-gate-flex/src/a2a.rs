@@ -322,6 +322,17 @@ pub fn message_context_id(params: &Value) -> Option<String> {
         .map(String::from)
 }
 
+/// The decision carried by an approver's message: the `decision` member of the first data part
+/// (`{"data": {"decision": "approve" | "reject"}}`). `None` when the message carries no data part
+/// with a decision, in which case it is treated as an ordinary message.
+pub fn message_decision(params: &Value) -> Option<Value> {
+    params
+        .pointer("/message/parts")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|part| part.pointer("/data/decision").cloned())
+}
+
 pub fn is_gate_id(id: &str) -> bool {
     id.starts_with(GATE_ID_PREFIX)
 }
@@ -331,7 +342,8 @@ pub fn is_gate_id(id: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
     Blocked,
-    ApprovalRejected,
+    NotAnApprover,
+    AlreadyDecided,
     ApprovalTimedOut,
     ApprovalConsumed,
     StoreUnavailable,
@@ -355,7 +367,8 @@ impl Fail {
     fn info(&self) -> FailInfo {
         let (rpc_code, http_status, reason) = match self {
             Fail::Blocked => (POLICY_RPC_CODE, 403, "BLOCKED_BY_POLICY"),
-            Fail::ApprovalRejected => (POLICY_RPC_CODE, 403, "APPROVAL_REJECTED"),
+            Fail::NotAnApprover => (POLICY_RPC_CODE, 403, "NOT_AN_APPROVER"),
+            Fail::AlreadyDecided => (POLICY_RPC_CODE, 409, "APPROVAL_ALREADY_DECIDED"),
             Fail::ApprovalTimedOut => (POLICY_RPC_CODE, 403, "APPROVAL_TIMED_OUT"),
             Fail::ApprovalConsumed => (POLICY_RPC_CODE, 403, "APPROVAL_ALREADY_USED"),
             Fail::StoreUnavailable => (POLICY_RPC_CODE, 503, "APPROVAL_STORE_UNAVAILABLE"),
@@ -455,9 +468,16 @@ fn grpc_denied_response(detail: &str) -> Response {
 
 // ── gate task rendering ─────────────────────────────────────────────────────────────────────
 
-/// Render the v1 Task JSON for a gate task.
-pub fn task_json(gate_id: &str, context_id: &str, state: &str, text: &str, ts: u64) -> Value {
-    json!({
+/// Render the v1 Task JSON for a gate task. `metadata` is attached only for approver views.
+pub fn task_json(
+    gate_id: &str,
+    context_id: &str,
+    state: &str,
+    text: &str,
+    ts: u64,
+    metadata: Option<Value>,
+) -> Value {
+    let mut task = json!({
         "id": gate_id,
         "contextId": context_id,
         "status": {
@@ -471,7 +491,11 @@ pub fn task_json(gate_id: &str, context_id: &str, state: &str, text: &str, ts: u
                 "parts": [{ "text": text, "mediaType": "text/plain" }],
             },
         },
-    })
+    });
+    if let Some(m) = metadata {
+        task["metadata"] = m;
+    }
+    task
 }
 
 /// Wrap a Task for the response to `op` on `wire`.
@@ -778,10 +802,30 @@ mod tests {
 
     #[test]
     fn error_shapes() {
-        let r = error_response(&Wire::Rpc(json!("x")), Fail::ApprovalRejected, "no");
+        let r = error_response(&Wire::Rpc(json!("x")), Fail::NotAnApprover, "no");
         assert_eq!(r.status_code(), 200);
-        let r = error_response(&Wire::Http, Fail::ApprovalRejected, "no");
+        let r = error_response(&Wire::Http, Fail::NotAnApprover, "no");
         assert_eq!(r.status_code(), 403);
+        let r = error_response(&Wire::Http, Fail::AlreadyDecided, "no");
+        assert_eq!(r.status_code(), 409);
+    }
+
+    #[test]
+    fn decision_is_read_from_a_data_part() {
+        let msg = |parts: Value| json!({"message": {"taskId": "hitl-1", "parts": parts}});
+        assert_eq!(
+            message_decision(&msg(json!([{"data": {"decision": "approve"}}]))),
+            Some(json!("approve"))
+        );
+        // First part carrying a decision wins; text-only messages carry none.
+        assert_eq!(
+            message_decision(&msg(
+                json!([{"text": "ok"}, {"data": {"decision": "reject"}}])
+            )),
+            Some(json!("reject"))
+        );
+        assert_eq!(message_decision(&msg(json!([{"text": "approve"}]))), None);
+        assert_eq!(message_decision(&json!({})), None);
     }
 
     #[test]

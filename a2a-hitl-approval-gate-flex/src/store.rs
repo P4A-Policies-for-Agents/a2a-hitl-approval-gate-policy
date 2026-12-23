@@ -45,6 +45,9 @@ pub struct Record {
     pub context_id: String,
     /// SHA-256 hex of the principal header value (`anon` when absent).
     pub principal: String,
+    /// Client id the upstream authentication policy set for the caller ("" when absent). Shown
+    /// to approvers as `requesterClientId`.
+    pub caller_client_id: String,
     /// A2A operation name of the stored request (`SendMessage` / `SendStreamingMessage`).
     pub op: String,
     /// True when the stored request arrived as JSON-RPC (false: HTTP+JSON).
@@ -59,6 +62,7 @@ pub struct Record {
     pub expires_at: u64,
     pub reason: String,
     pub matched: Vec<String>,
+    /// Approver label (client id, or `principal:<fingerprint>`) once decided.
     pub approver: String,
     pub decided_at: u64,
 }
@@ -196,6 +200,7 @@ mod tests {
             approval_id: id.into(),
             context_id: "ctx".into(),
             principal: principal_fingerprint(Some("Bearer abc")),
+            caller_client_id: "caller-app".into(),
             op: "SendMessage".into(),
             rpc: true,
             path: "/".into(),

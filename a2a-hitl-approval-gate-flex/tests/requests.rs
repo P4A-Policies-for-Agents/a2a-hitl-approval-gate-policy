@@ -1,51 +1,30 @@
 // Copyright 2026 Salesforce, Inc. All rights reserved.
 
-//! End-to-end test against a real Flex Gateway: escalate, approve through the signed callback,
-//! and replay the original request to the backend exactly once.
+//! End-to-end tests against a real Flex Gateway.
+//!
+//! A risky SendMessage is held as TASK_STATE_INPUT_REQUIRED, the approval channel is notified,
+//! an unidentified approver is refused, and the held request never reaches the agent.
+//!
+//! Approving needs an approver identity set by an upstream authentication policy. This rig has
+//! none, so the approval happy path (approve, single-use replay, reject) is covered
+//! by the pdk-unit tests in `src/tests.rs`, and by the live A2D run with an authentication policy
+//! in front of the gate.
 
 mod common;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use hmac::{Hmac, Mac};
 use httpmock::MockServer;
 use pdk_test::port::Port;
 use pdk_test::services::flex::{ApiConfig, Flex, FlexConfig, PolicyConfig};
 use pdk_test::services::httpmock::{HttpMock, HttpMockConfig};
 use pdk_test::{pdk_test, TestComposite};
 use serde_json::{json, Value};
-use sha2::Sha256;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
 
 const FLEX_PORT: Port = 8081;
-const SECRET: &str = "0123456789abcdef0123456789abcdef";
-
-fn decision_token(approval_id: &str, decision: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let segment = |v: &Value| URL_SAFE_NO_PAD.encode(v.to_string());
-    let signing_input = format!(
-        "{}.{}",
-        segment(&json!({"alg": "HS256", "typ": "JWT"})),
-        segment(&json!({
-            "sub": approval_id,
-            "decision": decision,
-            "approver": "it@example.com",
-            "exp": now + 300,
-        }))
-    );
-    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).expect("hmac key");
-    mac.update(signing_input.as_bytes());
-    format!(
-        "{}.{}",
-        signing_input,
-        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-    )
-}
+/// A caller presenting a credential, but no upstream authentication policy in this rig sets an
+/// approver identity for it, so it is refused as a non-approver.
+const APPROVER: &str = "Bearer approver-token";
 
 fn send_message(id: i64, text: &str, task_id: Option<&str>) -> Value {
     let mut message = json!({
@@ -58,8 +37,29 @@ fn send_message(id: i64, text: &str, task_id: Option<&str>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "SendMessage", "params": {"message": message}})
 }
 
+fn decision_message(gate: &str, decision: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 9, "method": "SendMessage",
+        "params": {"message": {
+            "messageId": "d-1", "role": "ROLE_USER", "contextId": "ctx-1",
+            "taskId": gate, "parts": [{"data": {"decision": decision}}]
+        }}
+    })
+}
+
+fn rule_config() -> Value {
+    json!({
+        "mode": "rules",
+        "rules": [{"name": "delete", "path": "message.parts[*].text", "pattern": "(?i)delete", "verdict": "escalate"}],
+        "approvers": ["approver-1"],
+        "approvalTtlSeconds": 120,
+        "approvalChannel": {"service": "http://backend", "path": "/notify"},
+        "storage": {"mode": "local"}
+    })
+}
+
 #[pdk_test]
-async fn escalate_approve_and_replay() -> anyhow::Result<()> {
+async fn escalate_is_held_and_unidentified_approver_is_refused() -> anyhow::Result<()> {
     // The backend doubles as the protected agent and the approval channel (distinct paths).
     let httpmock_config = HttpMockConfig::builder()
         .port(80)
@@ -69,17 +69,7 @@ async fn escalate_approve_and_replay() -> anyhow::Result<()> {
 
     let policy_config = PolicyConfig::builder()
         .name(POLICY_NAME)
-        .configuration(json!({
-            "mode": "rules",
-            "rules": [{"name": "delete", "path": "message.parts[*].text", "pattern": "(?i)delete", "verdict": "escalate"}],
-            "approvalChannel": {
-                "service": "http://backend",
-                "path": "/notify",
-                "callbackSecret": SECRET,
-                "approvalTtlSeconds": 120
-            },
-            "storage": {"mode": "local"}
-        }))
+        .configuration(rule_config())
         .build();
 
     let api_config = ApiConfig::builder()
@@ -116,7 +106,7 @@ async fn escalate_approve_and_replay() -> anyhow::Result<()> {
         .await;
     let agent = mock_server
         .mock_async(|when, then| {
-            when.method("POST").path_contains("/agent").body_contains("delete the table");
+            when.method("POST").path_contains("/agent");
             then.status(200)
                 .header("content-type", "application/json")
                 .body(r#"{"jsonrpc":"2.0","id":2,"result":{"message":{"messageId":"a-1","role":"ROLE_AGENT","parts":[{"text":"done"}]}}}"#);
@@ -142,37 +132,29 @@ async fn escalate_approve_and_replay() -> anyhow::Result<()> {
     notify.assert_async().await;
     assert_eq!(agent.hits_async().await, 0);
 
-    // 2. A human approves through the signed callback.
+    // 2. A decision without an upstream approver identity is refused (fail closed).
     let resp = client
-        .post(format!("{flex_url}/a2a-hitl/decision/{gate}"))
-        .bearer_auth(decision_token(&gate, "approve"))
+        .post(format!("{flex_url}/"))
+        .header("authorization", APPROVER)
+        .json(&decision_message(&gate, "approve"))
         .send()
         .await?;
-    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await?;
+    assert_eq!(v["error"]["data"][0]["reason"], "NOT_AN_APPROVER", "{v}");
 
-    // 3. The caller continues: the original request is replayed to the agent.
+    // 3. The caller resumes: still held, and the agent has not been reached.
     let resp = client
         .post(format!("{flex_url}/"))
         .header("authorization", "Bearer caller")
         .json(&send_message(2, "go ahead", Some(&gate)))
         .send()
         .await?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(agent.hits_async().await, 1);
-
-    // 4. The approval is single-use.
-    let resp = client
-        .post(format!("{flex_url}/"))
-        .header("authorization", "Bearer caller")
-        .json(&send_message(3, "again", Some(&gate)))
-        .send()
-        .await?;
     let v: Value = resp.json().await?;
     assert_eq!(
-        v["error"]["data"][0]["reason"], "APPROVAL_ALREADY_USED",
+        v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
         "{v}"
     );
-    assert_eq!(agent.hits_async().await, 1);
+    assert_eq!(agent.hits_async().await, 0);
 
     Ok(())
 }
@@ -186,11 +168,7 @@ async fn non_a2a_traffic_passes_through() -> anyhow::Result<()> {
         .build();
     let policy_config = PolicyConfig::builder()
         .name(POLICY_NAME)
-        .configuration(json!({
-            "rules": [{"name": "delete", "path": "message.parts[*].text", "pattern": "(?i)delete", "verdict": "escalate"}],
-            "approvalChannel": {"service": "http://backend", "callbackSecret": SECRET},
-            "storage": {"mode": "local"}
-        }))
+        .configuration(rule_config())
         .build();
     let api_config = ApiConfig::builder()
         .name("myApi")
@@ -259,7 +237,9 @@ async fn live_judge_flow(provider: &str, host: &str, key_var: &str) -> anyhow::R
         .configuration(json!({
             "mode": "llm-judge",
             "judge": {"provider": provider, "service": host, "apiKey": key, "timeoutMs": 20000, "failMode": "block"},
-            "approvalChannel": {"service": "http://backend", "path": "/notify", "callbackSecret": SECRET, "approvalTtlSeconds": 120},
+            "approvers": ["approver-1"],
+            "approvalTtlSeconds": 120,
+            "approvalChannel": {"service": "http://backend", "path": "/notify"},
             "storage": {"mode": "local"}
         }))
         .build();
@@ -341,21 +321,16 @@ async fn live_judge_flow(provider: &str, host: &str, key_var: &str) -> anyhow::R
     notify.assert_async().await;
     assert_eq!(agent.hits_async().await, 1);
 
-    // 3. Approve, then continue: the original request is replayed exactly once.
-    let resp = client
-        .post(format!("{flex_url}/a2a-hitl/decision/{gate}"))
-        .bearer_auth(decision_token(&gate, "approve"))
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 200);
+    // 3. An unidentified approver cannot release it.
     let resp = client
         .post(format!("{flex_url}/"))
-        .header("authorization", "Bearer caller")
-        .json(&send_message(3, "go ahead", Some(&gate)))
+        .header("authorization", APPROVER)
+        .json(&decision_message(&gate, "approve"))
         .send()
         .await?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(agent.hits_async().await, 2);
+    let v: Value = resp.json().await?;
+    assert_eq!(v["error"]["data"][0]["reason"], "NOT_AN_APPROVER", "{v}");
+    assert_eq!(agent.hits_async().await, 1);
     Ok(())
 }
 

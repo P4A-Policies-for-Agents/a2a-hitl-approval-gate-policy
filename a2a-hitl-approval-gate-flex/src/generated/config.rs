@@ -1,14 +1,6 @@
 use serde::Deserialize;
 #[derive(Deserialize, Clone, Debug)]
 pub struct ApprovalChannelConfig {
-    #[serde(alias = "approvalTtlSeconds")]
-    pub approval_ttl_seconds: Option<i64>,
-    #[serde(alias = "callbackPath")]
-    pub callback_path: Option<String>,
-    #[serde(alias = "callbackSecret")]
-    pub callback_secret: String,
-    #[serde(alias = "includeRequest")]
-    pub include_request: Option<bool>,
     #[serde(alias = "path")]
     pub path: Option<String>,
     #[serde(
@@ -17,8 +9,6 @@ pub struct ApprovalChannelConfig {
         deserialize_with = "pdk::serde::deserialize_service_opt"
     )]
     pub service: Option<pdk::hl::Service>,
-    #[serde(alias = "timeoutAction")]
-    pub timeout_action: Option<String>,
     #[serde(alias = "timeoutMs")]
     pub timeout_ms: Option<i64>,
 }
@@ -107,21 +97,33 @@ pub struct StorageConfig {
 #[derive(Deserialize, Clone, Debug)]
 pub struct Config {
     #[serde(alias = "approvalChannel")]
-    pub approval_channel: ApprovalChannelConfig,
+    pub approval_channel: Option<ApprovalChannelConfig>,
+    #[serde(alias = "approvalTtlSeconds")]
+    pub approval_ttl_seconds: Option<i64>,
+    #[serde(alias = "approvedMessage")]
+    pub approved_message: Option<String>,
+    #[serde(alias = "approvers")]
+    pub approvers: Vec<String>,
     #[serde(alias = "auditSink")]
     pub audit_sink: Option<AuditSinkConfig>,
+    #[serde(alias = "includeRequest")]
+    pub include_request: Option<bool>,
     #[serde(alias = "judge")]
     pub judge: Option<JudgeConfig>,
     #[serde(alias = "maxRequestBytes")]
     pub max_request_bytes: Option<i64>,
     #[serde(alias = "mode")]
     pub mode: Option<String>,
+    #[serde(alias = "pendingMessage")]
+    pub pending_message: Option<String>,
     #[serde(alias = "principalHeader")]
     pub principal_header: Option<String>,
     #[serde(alias = "rules")]
     pub rules: Option<Vec<Rules0Config>>,
     #[serde(alias = "storage")]
     pub storage: Option<StorageConfig>,
+    #[serde(alias = "timeoutAction")]
+    pub timeout_action: Option<String>,
 }
 #[pdk::hl::entrypoint_flex]
 fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
@@ -132,10 +134,12 @@ fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
                 String::from_utf8_lossy(abi.get_configuration()), err
             )
         })?;
-    let current = config.approval_channel;
-    if current.service.is_some() {
-        let service = current.service.unwrap();
-        abi.service_create(service)?;
+    if config.approval_channel.is_some() {
+        let current = config.approval_channel.clone().unwrap();
+        if current.service.is_some() {
+            let service = current.service.unwrap();
+            abi.service_create(service)?;
+        }
     }
     if config.audit_sink.is_some() {
         let current = config.audit_sink.clone().unwrap();

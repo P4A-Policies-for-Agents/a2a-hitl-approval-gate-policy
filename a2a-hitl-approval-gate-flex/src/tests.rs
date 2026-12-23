@@ -4,9 +4,11 @@
 //!
 //! Storage is `local`; the approval channel, judge and audit sink are mock upstreams; the default
 //! backend stands in for the protected A2A agent and records what is forwarded to it.
+//!
+//! Approvers are identified by an upstream authentication policy. The tests stand in for that
+//! policy by attaching an `AuthenticationData` with a `client_id` to the request.
 
-use crate::approval::tests::{mint, SECRET};
-use crate::time::now_unix_secs;
+use pdk::authentication::AuthenticationData;
 use pdk_unit::{UnitHttpMessage, UnitHttpRequest, UnitHttpResponse, UnitTest, UnitTestBuilder};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -14,8 +16,12 @@ use std::rc::Rc;
 
 const ALICE: &str = "Bearer alice-token";
 const BOB: &str = "Bearer bob-token";
+/// Approver credential (the raw bearer is never the approver identity; the client id is).
+const APPROVER: &str = "Bearer approver-token";
+/// Client id of the listed approver, as an upstream authentication policy would set it.
+const APPROVER_CLIENT: &str = "approver-1";
 
-// ── rig ─────────────────────────────────────────────────────────────────────────────────────
+// ── rig ─────────────────────────────────────────────────────────────────────────────────────────
 
 struct Rig {
     tester: UnitTest,
@@ -57,11 +63,9 @@ fn base_config() -> Value {
             {"name": "delete-words", "path": "message.parts[*].text", "pattern": "(?i)\\bdelete\\b", "verdict": "escalate"},
             {"name": "drop-table", "path": "message.parts[*].text", "pattern": "(?i)drop table", "verdict": "block"}
         ],
-        "approvalChannel": {
-            "service": "http://approvals.test",
-            "callbackSecret": SECRET,
-            "approvalTtlSeconds": 120
-        },
+        "approvers": [APPROVER_CLIENT],
+        "approvalTtlSeconds": 120,
+        "approvalChannel": {"service": "http://approvals.test"},
         "auditSink": {"service": "http://audit.test"},
         "storage": {"mode": "local"}
     })
@@ -155,7 +159,7 @@ impl Rig {
     }
 }
 
-// ── request builders ────────────────────────────────────────────────────────────────────────
+// ── request builders ────────────────────────────────────────────────────────────────────────────
 
 fn rpc(method: &str, id: Value, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
@@ -174,12 +178,33 @@ fn message(text: &str, task_id: Option<&str>) -> Value {
     json!({"message": m})
 }
 
+/// An approver's decision: a SendMessage naming the gate task, carrying a data part.
+fn decision_message(gate: &str, decision: &str) -> Value {
+    json!({"message": {
+        "messageId": "d-1",
+        "role": "ROLE_USER",
+        "contextId": "ctx-1",
+        "taskId": gate,
+        "parts": [{"data": {"decision": decision}}]
+    }})
+}
+
 fn post_as(who: &str, path: &str, body: String) -> UnitHttpRequest {
     UnitHttpRequest::post()
         .with_path(path)
         .with_header("content-type", "application/json")
         .with_header("authorization", who)
         .with_body(body)
+}
+
+/// Attach the upstream authentication identity an authentication policy would set.
+fn as_client(req: UnitHttpRequest, client_id: &str) -> UnitHttpRequest {
+    req.with_authentication_data(AuthenticationData {
+        principal: None,
+        client_id: Some(client_id.to_string()),
+        client_name: None,
+        properties: json!({}).into(),
+    })
 }
 
 fn send_msg(who: &str, id: i64, text: &str, task_id: Option<&str>) -> UnitHttpRequest {
@@ -190,18 +215,20 @@ fn send_msg(who: &str, id: i64, text: &str, task_id: Option<&str>) -> UnitHttpRe
     )
 }
 
+/// A listed approver's decision over JSON-RPC.
+fn decide(client_id: &str, id: i64, gate: &str, decision: &str) -> UnitHttpRequest {
+    as_client(
+        post_as(
+            APPROVER,
+            "/",
+            rpc("SendMessage", json!(id), decision_message(gate, decision)),
+        ),
+        client_id,
+    )
+}
+
 fn get_task(who: &str, id: i64, task: &str) -> UnitHttpRequest {
     post_as(who, "/", rpc("GetTask", json!(id), json!({"id": task})))
-}
-
-fn callback(id: &str, token: &str) -> UnitHttpRequest {
-    UnitHttpRequest::post()
-        .with_path(format!("/a2a-hitl/decision/{}", id))
-        .with_header("authorization", format!("Bearer {}", token))
-}
-
-fn decision_token(id: &str, decision: &str) -> String {
-    mint(SECRET, id, decision, Some(now_unix_secs() as i64 + 300))
 }
 
 fn json_of(resp: &UnitHttpResponse) -> Value {
@@ -216,9 +243,9 @@ fn rpc_reason(v: &Value) -> String {
         .to_string()
 }
 
-/// Escalate a risky message as `who` and return the gate task id.
-fn escalate_as(rig: &mut Rig, who: &str) -> String {
-    let r = rig.send(send_msg(who, 1, "please delete the customer table", None));
+/// Send a risky message as `who` and return the gate task id.
+fn escalate(rig: &mut Rig, req: UnitHttpRequest) -> String {
+    let r = rig.send(req);
     assert_eq!(r.status_code(), 200);
     let v = json_of(&r);
     assert_eq!(
@@ -231,7 +258,14 @@ fn escalate_as(rig: &mut Rig, who: &str) -> String {
         .to_string()
 }
 
-// ── pass-through and classification ─────────────────────────────────────────────────────────
+fn escalate_as(rig: &mut Rig, who: &str) -> String {
+    escalate(
+        rig,
+        send_msg(who, 1, "please delete the customer table", None),
+    )
+}
+
+// ── pass-through and classification ─────────────────────────────────────────────────────────────
 
 #[test]
 fn non_a2a_traffic_passes_untouched() {
@@ -245,7 +279,7 @@ fn non_a2a_traffic_passes_untouched() {
 #[test]
 fn local_mode_runs_the_whole_gate_without_a_control_plane() {
     // A gateway with no control-plane connection has no Anypoint data and no API context; the
-    // gate must still classify, escalate, accept the signed callback and replay exactly once.
+    // gate must still classify, escalate, accept the approver's decision and replay exactly once.
     let mut rig = rig(RigOpts {
         local_mode: true,
         ..RigOpts::default()
@@ -266,7 +300,7 @@ fn local_mode_runs_the_whole_gate_without_a_control_plane() {
         "an escalated request is held, not forwarded"
     );
 
-    let r = rig.send(callback(&gate, &decision_token(&gate, "approve")));
+    let r = rig.send(decide(APPROVER_CLIENT, 6, &gate, "approve"));
     assert_eq!(r.status_code(), 200);
     let r = rig.send(send_msg(ALICE, 7, "resend", Some(&gate)));
     assert_eq!(r.status_code(), 200);
@@ -433,7 +467,7 @@ fn oversize_send_is_rejected_after_classification() {
     assert_eq!(rig.forwarded(), 1);
 }
 
-// ── escalation ──────────────────────────────────────────────────────────────────────────────
+// ── escalation ──────────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn escalation_returns_input_required_gate_task_and_notifies() {
@@ -461,9 +495,9 @@ fn escalation_returns_input_required_gate_task_and_notifies() {
     let notices = rig.notices.borrow();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0]["gateTaskId"], id);
-    assert_eq!(
-        notices[0]["callback"]["path"],
-        format!("/a2a-hitl/decision/{}", id)
+    assert!(
+        notices[0].get("callback").is_none(),
+        "there is no out-of-band callback surface"
     );
     assert!(notices[0]["request"]
         .as_str()
@@ -471,6 +505,23 @@ fn escalation_returns_input_required_gate_task_and_notifies() {
         .contains("delete the customer table"));
     drop(notices);
     assert_eq!(rig.audit_events(), vec!["escalated"]);
+}
+
+#[test]
+fn escalation_without_a_channel_is_still_held_and_not_notified() {
+    let mut rig = rig(RigOpts {
+        config: json!({"approvalChannel": null}),
+        ..Default::default()
+    });
+    let gate = escalate_as(&mut rig, ALICE);
+    assert!(rig.notices.borrow().is_empty());
+    assert_eq!(rig.forwarded(), 0);
+
+    // Approval still works without a channel.
+    let r = rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve"));
+    assert_eq!(r.status_code(), 200);
+    rig.send(send_msg(ALICE, 3, "go", Some(&gate)));
+    assert_eq!(rig.forwarded(), 1);
 }
 
 #[test]
@@ -529,7 +580,114 @@ fn unreachable_approval_channel_fails_closed_and_leaves_no_pending_task() {
     assert_eq!(rig.forwarded(), 0);
 }
 
-// ── polling, approval, continuation ─────────────────────────────────────────────────────────
+// ── approver decisions ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn only_listed_approvers_can_decide() {
+    let mut rig = rig(RigOpts::default());
+    let gate = escalate_as(&mut rig, ALICE);
+
+    // A client id that is not on the list.
+    let v = json_of(&rig.send(decide("intruder", 2, &gate, "approve")));
+    assert_eq!(rpc_reason(&v), "NOT_AN_APPROVER");
+
+    // A credential with no upstream identity does not count as an approver.
+    let v = json_of(&rig.send(post_as(
+        APPROVER,
+        "/",
+        rpc("SendMessage", json!(3), decision_message(&gate, "approve")),
+    )));
+    assert_eq!(rpc_reason(&v), "NOT_AN_APPROVER");
+
+    // A listed approver naming an unknown gate: TASK_NOT_FOUND.
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 4, "hitl-nope", "approve")));
+    assert_eq!(rpc_reason(&v), "TASK_NOT_FOUND");
+
+    // A listed approver with a verb other than approve/reject: INVALID_REQUEST.
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 5, &gate, "maybe")));
+    assert_eq!(rpc_reason(&v), "INVALID_REQUEST");
+
+    // Nothing above changed the gate or forwarded the request.
+    assert_eq!(rig.forwarded(), 0);
+    let v = json_of(&rig.send(get_task(ALICE, 6, &gate)));
+    assert_eq!(v["result"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+
+    // The caller's continuation is still held, not forwarded.
+    let v = json_of(&rig.send(send_msg(ALICE, 7, "go ahead", Some(&gate))));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{v}"
+    );
+    assert_eq!(rig.forwarded(), 0);
+}
+
+#[test]
+fn requester_can_approve_its_own_request_when_listed() {
+    let mut rig = rig(RigOpts {
+        config: json!({"approvers": [APPROVER_CLIENT, "caller-app"]}),
+        ..Default::default()
+    });
+    // The agent asks for confirmation before completing a task: the requester is itself on the
+    // approver list and decides its own held request.
+    let gate = escalate(
+        &mut rig,
+        as_client(
+            send_msg(ALICE, 1, "please delete the customer table", None),
+            "caller-app",
+        ),
+    );
+    let v = json_of(&rig.send(decide("caller-app", 2, &gate, "approve")));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{v}"
+    );
+    assert_eq!(rig.forwarded(), 0, "approval alone does not forward");
+
+    // Resending on the same task releases the held request, once.
+    let v = json_of(&rig.send(as_client(
+        send_msg(ALICE, 3, "go ahead", Some(&gate)),
+        "caller-app",
+    )));
+    assert_eq!(rig.forwarded(), 1, "{v}");
+}
+
+#[test]
+fn approver_sees_why_the_caller_does_not() {
+    let mut rig = rig(RigOpts::default());
+    let gate = escalate_as(&mut rig, ALICE);
+
+    let v = json_of(&rig.send(as_client(get_task(APPROVER, 2, &gate), APPROVER_CLIENT)));
+    let meta = &v["result"]["metadata"];
+    assert!(
+        meta["matchedRules"].to_string().contains("delete-words"),
+        "{v}"
+    );
+    assert!(meta["request"]
+        .as_str()
+        .unwrap()
+        .contains("delete the customer table"));
+
+    // The caller's own view carries none of it.
+    let v = json_of(&rig.send(get_task(ALICE, 3, &gate)));
+    assert!(v["result"]["metadata"].is_null(), "{v}");
+
+    // Someone neither the requester nor listed learns nothing, not even that the task exists.
+    let v = json_of(&rig.send(get_task(BOB, 4, &gate)));
+    assert_eq!(v["error"]["code"], -32001);
+}
+
+#[test]
+fn include_request_false_keeps_the_body_out_of_the_approver_view() {
+    let mut rig = rig(RigOpts {
+        config: json!({"includeRequest": false}),
+        ..Default::default()
+    });
+    let gate = escalate_as(&mut rig, ALICE);
+    let v = json_of(&rig.send(as_client(get_task(APPROVER, 2, &gate), APPROVER_CLIENT)));
+    assert!(v["result"]["metadata"]["request"].is_null(), "{v}");
+    assert!(!v.to_string().contains("delete the customer table"), "{v}");
+    assert!(rig.notices.borrow()[0]["request"].is_null());
+}
 
 #[test]
 fn approve_then_continue_forwards_original_once_with_current_id() {
@@ -548,19 +706,23 @@ fn approve_then_continue_forwards_original_once_with_current_id() {
     );
     assert_eq!(rig.forwarded(), 0);
 
-    // Human approves.
-    let r = rig.send(callback(&gate, &decision_token(&gate, "approve")));
-    assert_eq!(r.status_code(), 200);
-    assert_eq!(json_of(&r)["state"], "approved");
+    // A listed approver approves in-band.
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 4, &gate, "approve")));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{v}"
+    );
 
     // Idempotent replay of the same decision.
-    let r = rig.send(callback(&gate, &decision_token(&gate, "approve")));
-    assert_eq!(r.status_code(), 200);
-    assert_eq!(json_of(&r)["message"], "decision already recorded");
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 5, &gate, "approve")));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
 
     // Contradicting decision conflicts.
-    let r = rig.send(callback(&gate, &decision_token(&gate, "reject")));
-    assert_eq!(r.status_code(), 409);
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 6, &gate, "reject")));
+    assert_eq!(rpc_reason(&v), "APPROVAL_ALREADY_DECIDED");
 
     // Continue: the ORIGINAL request is forwarded, carrying this request's JSON-RPC id.
     let r = rig.send(send_msg(ALICE, 99, "innocent resend text", Some(&gate)));
@@ -583,35 +745,44 @@ fn approve_then_continue_forwards_original_once_with_current_id() {
     let v = json_of(&rig.send(get_task(ALICE, 101, &gate)));
     assert_eq!(v["result"]["status"]["state"], "TASK_STATE_COMPLETED");
 
-    let events = rig.audit_events();
-    assert_eq!(events, vec!["escalated", "approved", "forwarded"]);
+    assert_eq!(
+        rig.audit_events(),
+        vec!["escalated", "approved", "forwarded"]
+    );
 }
 
 #[test]
 fn rejection_blocks_continuation_and_reads_as_rejected() {
     let mut rig = rig(RigOpts::default());
     let gate = escalate_as(&mut rig, ALICE);
-    let r = rig.send(callback(&gate, &decision_token(&gate, "reject")));
-    assert_eq!(json_of(&r)["state"], "rejected");
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 2, &gate, "reject")));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"],
+        "TASK_STATE_REJECTED"
+    );
 
-    let v = json_of(&rig.send(send_msg(ALICE, 2, "go", Some(&gate))));
-    assert_eq!(rpc_reason(&v), "APPROVAL_REJECTED");
+    let v = json_of(&rig.send(send_msg(ALICE, 3, "go", Some(&gate))));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"],
+        "TASK_STATE_REJECTED"
+    );
     assert_eq!(rig.forwarded(), 0);
 
-    let v = json_of(&rig.send(get_task(ALICE, 3, &gate)));
+    let v = json_of(&rig.send(get_task(ALICE, 4, &gate)));
     assert_eq!(v["result"]["status"]["state"], "TASK_STATE_REJECTED");
+    assert_eq!(rig.audit_events(), vec!["escalated", "rejected"]);
 }
 
 #[test]
 fn continuation_is_bound_to_the_original_caller_and_operation() {
     let mut rig = rig(RigOpts::default());
     let gate = escalate_as(&mut rig, ALICE);
-    rig.send(callback(&gate, &decision_token(&gate, "approve")));
+    rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve"));
 
     // Another principal cannot learn of, poll or consume the task.
-    let v = json_of(&rig.send(send_msg(BOB, 2, "x", Some(&gate))));
+    let v = json_of(&rig.send(send_msg(BOB, 3, "x", Some(&gate))));
     assert_eq!(rpc_reason(&v), "TASK_NOT_FOUND");
-    let v = json_of(&rig.send(get_task(BOB, 3, &gate)));
+    let v = json_of(&rig.send(get_task(BOB, 4, &gate)));
     assert_eq!(v["error"]["code"], -32001);
     assert_eq!(rig.forwarded(), 0);
 
@@ -619,13 +790,13 @@ fn continuation_is_bound_to_the_original_caller_and_operation() {
     let v = json_of(&rig.send(post_as(
         ALICE,
         "/",
-        rpc("SendStreamingMessage", json!(4), message("x", Some(&gate))),
+        rpc("SendStreamingMessage", json!(5), message("x", Some(&gate))),
     )));
     assert_eq!(rpc_reason(&v), "INVALID_REQUEST");
     assert_eq!(rig.forwarded(), 0);
 
     // Same caller, same operation: still works.
-    rig.send(send_msg(ALICE, 5, "x", Some(&gate)));
+    rig.send(send_msg(ALICE, 6, "x", Some(&gate)));
     assert_eq!(rig.forwarded(), 1);
 }
 
@@ -639,7 +810,7 @@ fn unknown_gate_id_is_task_not_found() {
     assert_eq!(rig.forwarded(), 1);
 }
 
-// ── cancel / subscribe ──────────────────────────────────────────────────────────────────────
+// ── cancel / subscribe ──────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn cancel_gate_task_then_continuation_is_refused() {
@@ -662,10 +833,13 @@ fn cancel_gate_task_then_continuation_is_refused() {
     );
 
     // A late approval cannot revive it.
-    let r = rig.send(callback(&gate, &decision_token(&gate, "approve")));
-    assert_eq!(r.status_code(), 409);
-    let v = json_of(&rig.send(send_msg(ALICE, 4, "go", Some(&gate))));
-    assert_eq!(rpc_reason(&v), "APPROVAL_REJECTED");
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 4, &gate, "approve")));
+    assert_eq!(rpc_reason(&v), "APPROVAL_ALREADY_DECIDED");
+    let v = json_of(&rig.send(send_msg(ALICE, 5, "go", Some(&gate))));
+    assert_eq!(
+        v["result"]["task"]["status"]["state"],
+        "TASK_STATE_CANCELED"
+    );
     assert_eq!(rig.forwarded(), 0);
 }
 
@@ -673,12 +847,12 @@ fn cancel_gate_task_then_continuation_is_refused() {
 fn cancel_after_completion_is_not_cancellable() {
     let mut rig = rig(RigOpts::default());
     let gate = escalate_as(&mut rig, ALICE);
-    rig.send(callback(&gate, &decision_token(&gate, "approve")));
-    rig.send(send_msg(ALICE, 2, "go", Some(&gate)));
+    rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve"));
+    rig.send(send_msg(ALICE, 3, "go", Some(&gate)));
     let v = json_of(&rig.send(post_as(
         ALICE,
         "/",
-        rpc("CancelTask", json!(3), json!({"id": gate})),
+        rpc("CancelTask", json!(4), json!({"id": gate})),
     )));
     assert_eq!(v["error"]["code"], -32002);
 }
@@ -719,7 +893,22 @@ fn http_json_task_routes_work_on_gate_tasks() {
     );
     assert_eq!(json_of(&r)["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
 
-    rig.send(callback(&gate, &decision_token(&gate, "approve")));
+    // The approver decides over HTTP+JSON.
+    let r = rig.send(as_client(
+        post_as(
+            APPROVER,
+            "/message:send",
+            decision_message(&gate, "approve").to_string(),
+        ),
+        APPROVER_CLIENT,
+    ));
+    assert_eq!(r.status_code(), 200);
+    assert_eq!(
+        json_of(&r)["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+
+    // The caller resumes: the original is forwarded once.
     let r = rig.send(post_as(
         ALICE,
         "/message:send",
@@ -731,64 +920,7 @@ fn http_json_task_routes_work_on_gate_tasks() {
     assert_eq!(fwd["message"]["parts"][0]["text"], "delete rows");
 }
 
-// ── callback endpoint ───────────────────────────────────────────────────────────────────────
-
-#[test]
-fn callback_rejects_bad_credentials_and_methods() {
-    let mut rig = rig(RigOpts::default());
-    let gate = escalate_as(&mut rig, ALICE);
-
-    // Missing / malformed / wrong-key / wrong-subject / no-exp tokens.
-    let r = rig.send(UnitHttpRequest::post().with_path(format!("/a2a-hitl/decision/{}", gate)));
-    assert_eq!(r.status_code(), 401);
-    let r = rig.send(callback(&gate, "not.a.jwt"));
-    assert_eq!(r.status_code(), 401);
-    let forged = mint(
-        "ffffffffffffffffffffffffffffffff",
-        &gate,
-        "approve",
-        Some(now_unix_secs() as i64 + 300),
-    );
-    assert_eq!(rig.send(callback(&gate, &forged)).status_code(), 401);
-    let other = mint(
-        SECRET,
-        "hitl-other",
-        "approve",
-        Some(now_unix_secs() as i64 + 300),
-    );
-    assert_eq!(rig.send(callback(&gate, &other)).status_code(), 401);
-    let noexp = mint(SECRET, &gate, "approve", None);
-    assert_eq!(rig.send(callback(&gate, &noexp)).status_code(), 401);
-
-    // The caller's own bearer token is not a decision.
-    let r = rig.send(post_as(
-        ALICE,
-        &format!("/a2a-hitl/decision/{}", gate),
-        String::new(),
-    ));
-    assert_eq!(r.status_code(), 401);
-
-    // Wrong method.
-    let r = rig.send(UnitHttpRequest::get().with_path(format!("/a2a-hitl/decision/{}", gate)));
-    assert_eq!(r.status_code(), 405);
-
-    // Still pending after all that.
-    let v = json_of(&rig.send(get_task(ALICE, 2, &gate)));
-    assert_eq!(v["result"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
-    assert_eq!(rig.forwarded(), 0);
-}
-
-#[test]
-fn callback_for_unknown_approval_is_404() {
-    let mut rig = rig(RigOpts::default());
-    let r = rig.send(callback(
-        "hitl-nope",
-        &decision_token("hitl-nope", "approve"),
-    ));
-    assert_eq!(r.status_code(), 404);
-}
-
-// ── judge ───────────────────────────────────────────────────────────────────────────────────
+// ── judge ───────────────────────────────────────────────────────────────────────────────────────
 
 fn decisions_body(p: f64) -> String {
     json!({"answers": [
@@ -948,7 +1080,7 @@ fn both_mode_takes_the_stricter_verdict() {
     );
 }
 
-// ── configuration / bodiless requests ───────────────────────────────────────────────────────
+// ── configuration / bodiless requests ───────────────────────────────────────────────────────────
 
 fn bare_tester(config: Value, agent_hits: Rc<Cell<u32>>) -> UnitTest {
     UnitTestBuilder::default()
@@ -969,7 +1101,8 @@ fn bodiless_get_passes_through() {
     let mut tester = bare_tester(
         json!({
             "rules": [{"name": "r", "path": "message.parts[*].text", "pattern": "x", "verdict": "escalate"}],
-            "approvalChannel": {"service": "http://approvals.test", "callbackSecret": SECRET},
+            "approvers": [APPROVER_CLIENT],
+            "approvalChannel": {"service": "http://approvals.test"},
             "storage": {"mode": "local"}
         }),
         hits.clone(),
@@ -985,7 +1118,8 @@ fn invalid_configuration_fails_to_load() {
     // mode "rules" (the default) with no rules would silently allow everything: refuse it.
     let mut tester = bare_tester(
         json!({
-            "approvalChannel": {"service": "http://approvals.test", "callbackSecret": SECRET},
+            "approvers": [APPROVER_CLIENT],
+            "approvalChannel": {"service": "http://approvals.test"},
             "storage": {"mode": "local"}
         }),
         hits.clone(),
@@ -997,11 +1131,28 @@ fn invalid_configuration_fails_to_load() {
         503
     );
 
-    // Callback secret shorter than 32 bytes.
+    // No approvers: a gate nobody can decide is refused at load.
     let mut tester = bare_tester(
         json!({
-            "rules": [{"name": "r", "verdict": "escalate"}],
-            "approvalChannel": {"service": "http://approvals.test", "callbackSecret": "short"},
+            "rules": [{"name": "r", "path": "message.parts[*].text", "pattern": "x", "verdict": "escalate"}],
+            "approvalChannel": {"service": "http://approvals.test"},
+            "storage": {"mode": "local"}
+        }),
+        hits.clone(),
+    );
+    assert_eq!(
+        tester
+            .request(UnitHttpRequest::get().with_path("/hello"))
+            .status_code(),
+        503
+    );
+
+    // An empty approver list is the same failure.
+    let mut tester = bare_tester(
+        json!({
+            "rules": [{"name": "r", "path": "message.parts[*].text", "pattern": "x", "verdict": "escalate"}],
+            "approvers": [],
+            "approvalChannel": {"service": "http://approvals.test"},
             "storage": {"mode": "local"}
         }),
         hits.clone(),
@@ -1015,7 +1166,7 @@ fn invalid_configuration_fails_to_load() {
     assert_eq!(hits.get(), 0);
 }
 
-// ── hardening: malformed bodies, encoded paths, route binding, judge truncation, callback path ──
+// ── hardening: malformed bodies, encoded paths, route binding, judge truncation ─────────────────
 
 #[test]
 fn unparseable_a2a_shaped_bodies_are_rejected_not_forwarded() {
@@ -1075,7 +1226,7 @@ fn continuation_is_bound_to_the_original_route() {
         .as_str()
         .unwrap()
         .to_string();
-    rig.send(callback(&gate, &decision_token(&gate, "approve")));
+    rig.send(decide(APPROVER_CLIENT, 1, &gate, "approve"));
 
     // Another tenant prefix cannot consume the approval.
     let r = rig.send(post_as(
@@ -1128,15 +1279,73 @@ fn oversized_judge_input_is_never_allowed_on_a_prefix_alone() {
     assert_eq!(rig.forwarded(), 1);
 }
 
+// ── caller-facing input-required text ───────────────────────────────────────────────────────
+
+fn caller_text(task: &Value) -> &str {
+    task["status"]["message"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+}
+
 #[test]
-fn callback_path_of_slash_is_refused() {
-    let hits = Rc::new(Cell::new(0));
-    let mut tester = bare_tester(
-        json!({
-            "rules": [{"name": "r", "verdict": "escalate"}],
-            "approvalChannel": {"service": "http://approvals.test", "callbackSecret": SECRET, "callbackPath": "/"},
-            "storage": {"mode": "local"}
+fn configured_input_required_texts_are_returned_to_the_caller() {
+    let mut rig = rig(RigOpts {
+        config: json!({
+            "pendingMessage": "Waiting for sign-off from the finance desk.",
+            "approvedMessage": "Signed off. Send the request again with this task id."
         }),
+        ..RigOpts::default()
+    });
+    let v = json_of(&rig.send(send_msg(ALICE, 1, "please delete the customer table", None)));
+    let task = &v["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert_eq!(
+        caller_text(task),
+        "Waiting for sign-off from the finance desk."
+    );
+    let gate = task["id"].as_str().unwrap().to_string();
+
+    // Approved is still input-required for the caller, with the approved text.
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve")));
+    let task = &v["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert_eq!(
+        caller_text(task),
+        "Signed off. Send the request again with this task id."
+    );
+
+    // GetTask from the submitter returns the same approved text.
+    let v = json_of(&rig.send(get_task(ALICE, 3, &gate)));
+    assert_eq!(
+        caller_text(&v["result"]),
+        "Signed off. Send the request again with this task id."
+    );
+    assert_eq!(rig.forwarded(), 0, "approval alone does not forward");
+}
+
+#[test]
+fn blank_caller_text_falls_back_to_the_built_in_text() {
+    let mut rig = rig(RigOpts {
+        config: json!({"pendingMessage": "   ", "approvedMessage": ""}),
+        ..RigOpts::default()
+    });
+    let v = json_of(&rig.send(send_msg(ALICE, 1, "please delete the customer table", None)));
+    let task = &v["result"]["task"];
+    assert_eq!(caller_text(task), crate::settings::DEFAULT_PENDING_TEXT);
+    let gate = task["id"].as_str().unwrap().to_string();
+    let v = json_of(&rig.send(decide(APPROVER_CLIENT, 2, &gate, "approve")));
+    assert_eq!(
+        caller_text(&v["result"]["task"]),
+        crate::settings::DEFAULT_APPROVED_TEXT
+    );
+}
+
+#[test]
+fn overlong_caller_text_fails_to_load() {
+    let hits = Rc::new(Cell::new(0));
+    let too_long = "x".repeat(crate::settings::MAX_CALLER_TEXT_CHARS + 1);
+    let mut tester = bare_tester(
+        merge(base_config(), json!({"pendingMessage": too_long})),
         hits.clone(),
     );
     assert_eq!(

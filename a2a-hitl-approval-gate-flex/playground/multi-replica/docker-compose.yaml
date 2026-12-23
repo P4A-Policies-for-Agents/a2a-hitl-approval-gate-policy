@@ -27,6 +27,6 @@ services:
   backend:
     image: kennethreitz/httpbin
 #
-# Race checks: with the stack up, `python3 -I race.py [rounds]` fires simultaneous resumes and
-# conflicting approve/reject callbacks across both replicas and asserts a single winner and a
-# single forward per approval.
+# Race checks: with the stack up, `python3 -I race.py [rounds]` fires simultaneous resumes, GetTask
+# and cancel calls across both replicas and asserts the held gate stays consistent and is never
+# forwarded (the playground has no authentication policy, so decisions are covered by unit tests).

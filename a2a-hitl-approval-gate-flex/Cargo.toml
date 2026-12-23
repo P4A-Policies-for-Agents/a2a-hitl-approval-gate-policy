@@ -1,14 +1,14 @@
 # Copyright 2026 Salesforce, Inc. All rights reserved.
 [package]
 name = "a2a_hitl_approval_gate"
-version = "1.0.1"
+version = "2.2.0"
 rust-version = "1.97.0"
 edition = "2021"
 resolver = "2"
 
 [package.metadata.anypoint]
 group_id = "00000000-0000-0000-0000-000000000000"
-definition_asset_id = { name = "a2a-hitl-approval-gate", version = "1.0.1" }
+definition_asset_id = { name = "a2a-hitl-approval-gate", version = "2.2.0" }
 implementation_asset_id = "a2a-hitl-approval-gate-flex"
 
 [lib]
@@ -21,8 +21,6 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 anyhow = "1.0"
 regex = "1.11"
 uuid = { version = "1.0", features = ["v4"] }
-hmac = "0.12"
-base64 = "0.22"
 sha2 = "0.10"
 
 [dev-dependencies]

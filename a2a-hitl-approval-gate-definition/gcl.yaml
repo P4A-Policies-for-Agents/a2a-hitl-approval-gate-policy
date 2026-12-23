@@ -6,8 +6,8 @@ metadata:
     title: A2A HITL Approval Gate
     category: Security
     description: >-
-      A2A v1.0 human-in-the-loop gate. Rules and an LLM or Decisions-API judge classify risky
-      SendMessage calls, suspend them as input-required, and forward only after a signed approval.
+      A2A v1.0 human-in-the-loop gate. Rules and an LLM or Decisions-API judge hold risky SendMessage
+      calls as input-required; an approver on the configured list decides in-band, and the caller resumes.
     metadata/interfaceScope: api
     metadata/capabilities/assetTypes: a2a_v1
 spec:
@@ -27,13 +27,13 @@ spec:
     rules:
       type: array
       title: Rules
-      description: "Deterministic rules, evaluated in order. A block hit denies; an escalate hit suspends for approval."
+      description: "Deterministic rules, evaluated in order. A block hit denies; an escalate hit holds the request for approval."
       items:
         type: object
         properties:
           name:
             type: string
-            description: "Rule name, used in audit events and the approval request."
+            description: "Rule name, used in audit events and the approver view."
           path:
             type: string
             description: "Dotted JSON path into the request body, e.g. message.parts[0].text. Empty means the whole body."
@@ -138,12 +138,48 @@ spec:
                 attributes: false
             maxInputBytes:
               type: integer
-              description: "Cap on the request bytes sent to the judge. A larger input is cut and the request is escalated even if the judge allows."
+              description: "Cap on the request bytes sent to the judge. A larger input is cut and the request is held for approval even if the judge allows."
               default: 16384
               minimum: 256
+    approvers:
+      type: array
+      title: Approvers
+      description: "Client ids (preferred) or authentication principals allowed to approve or reject held requests. Matched against the identity an upstream authentication policy sets; this policy must run after one."
+      items:
+        type: string
+      uniqueItems: true
+      minItems: 1
+    approvalTtlSeconds:
+      type: integer
+      title: Approval window (seconds)
+      description: "How long a held request waits for a decision before it expires."
+      default: 3600
+      minimum: 30
+    pendingMessage:
+      type: string
+      title: Caller text while pending
+      description: "Status text the caller receives while a request is held (TASK_STATE_INPUT_REQUIRED). Caller-facing: keep rule and judge detail out. Up to 1024 characters. Empty uses the built-in text, which asks the caller to poll GetTask and resend once approved."
+    approvedMessage:
+      type: string
+      title: Caller text once approved
+      description: "Status text the caller receives after approval, still TASK_STATE_INPUT_REQUIRED. Should tell the caller to resend the original message with message.taskId set. Up to 1024 characters. Empty uses the built-in text."
+    timeoutAction:
+      type: string
+      title: Action on expiry
+      description: "What happens to a held request that expires without a decision."
+      enum:
+        - deny
+        - allow
+      default: deny
+    includeRequest:
+      type: boolean
+      title: Include request in approver view
+      description: "Include a truncated copy of the held request in the approver's view of the gate task and in the notification, if a channel is configured."
+      default: true
     approvalChannel:
       type: object
-      title: Approval channel
+      title: Approval notification channel
+      description: "Optional. Not part of A2A: notifies an out-of-band system (chat, ticketing) that a request is waiting. Without it, the caller relays the gate task id to the approver."
       properties:
         service:
           type: string
@@ -156,33 +192,6 @@ spec:
           type: integer
           default: 5000
           minimum: 100
-        callbackPath:
-          type: string
-          description: "Gateway path that receives signed decisions. The approval id is appended. Must be a sub-path (not /); it is matched on the decoded path."
-          default: /a2a-hitl/decision
-        callbackSecret:
-          type: string
-          description: "HS256 secret (at least 32 bytes) that signs the approval-callback JWT."
-          "@context":
-            "@characteristics":
-              - security:sensitive
-        approvalTtlSeconds:
-          type: integer
-          default: 3600
-          minimum: 30
-        includeRequest:
-          type: boolean
-          description: "Include a truncated copy of the request in the approval notification."
-          default: true
-        timeoutAction:
-          type: string
-          description: "What happens when an approval expires unanswered."
-          enum:
-            - deny
-            - allow
-          default: deny
-      required:
-        - callbackSecret
     storage:
       type: object
       title: Pending approval storage
@@ -219,7 +228,7 @@ spec:
     principalHeader:
       type: string
       title: Principal header
-      description: "Header that identifies the caller. Approvals are bound to its hashed value, so only the same caller can resume a suspended call."
+      description: "Header that identifies the caller. A held request can only be resumed by the same caller, identified by a hash of this value."
       default: authorization
     maxRequestBytes:
       type: integer
@@ -228,4 +237,4 @@ spec:
       default: 262144
       minimum: 1024
   required:
-    - approvalChannel
+    - approvers
