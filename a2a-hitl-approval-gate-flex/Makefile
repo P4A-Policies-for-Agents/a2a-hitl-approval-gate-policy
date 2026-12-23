@@ -53,8 +53,42 @@ test-unit: ## Run unit tests only (no Docker required)
 	@cargo test --lib -- --nocapture
 
 .PHONY: test
-test: build tests/config/registration.yaml ## Run integration tests
-	@cargo test $(TEST) -- --nocapture
+test: tests/config/registration.yaml stage-policies ## Run integration tests
+	@export POLICY_REF_NAME=$(POLICY_REF_NAME); cargo test $(TEST) -- --nocapture --test-threads=1
+
+# Lays out the <groupId>/<assetId>/<version>/ tree the gateway loads (POLICY_DIR in tests/common)
+# from the build output. `pdk install-policy` does the same but needs an anypoint-cli-v4 login and is
+# skipped on the checks runner. The implementation comes from BUILD_POLICY_DIR/$(CRATE_NAME)/implementation
+# and the definition from the sibling definition root (`make build` there writes target/definition).
+# Coordinates come from each exchange.json. Without the definition the gateway has no parent
+# Extension, the PolicyBinding is invalid, and requests reach the backend unprotected.
+.PHONY: build-tree
+build-tree: ## Builds the policy tree without installing it (no login needed)
+	@$(FLAGS) cargo build --target $(TARGET) --release
+	@cargo anypoint build-policy --target=$(BUILD_POLICY_DIR) --wasm=$(TARGET_DIR)/$(CRATE_NAME).wasm --min-runtime-version=$(MIN_FLEX_VERSION)
+
+DEF_ROOT ?= ../a2a-hitl-approval-gate-definition
+
+.PHONY: stage-policies
+stage-policies: build-tree ## Lays out policies_config for the integration tests (no login needed)
+	@set -e; \
+	IMPL=$(BUILD_POLICY_DIR)/$(CRATE_NAME)/implementation; \
+	DEF=$(DEF_ROOT)/target/definition; \
+	test -f $$IMPL/gcl.yaml || { echo "missing $$IMPL/gcl.yaml: build-tree produced no implementation"; exit 1; }; \
+	test -f $$DEF/gcl.yaml || { echo "missing $$DEF/gcl.yaml: run make build in $(DEF_ROOT) first"; exit 1; }; \
+	GROUP=$$(jq -r .groupId $$IMPL/exchange.json); \
+	IMPL_ID=$$(jq -r .assetId $$IMPL/exchange.json); \
+	IMPL_VER=$$(jq -r .version $$IMPL/exchange.json); \
+	DEF_ID=$$(jq -r .assetId $$DEF/exchange.json); \
+	DEF_VER=$$(jq -r .version $$DEF/exchange.json); \
+	rm -rf ./policies_config; \
+	mkdir -p ./policies_config/$$GROUP/$$IMPL_ID/$$IMPL_VER ./policies_config/$$GROUP/$$DEF_ID/$$DEF_VER; \
+	cp -R $$IMPL/. ./policies_config/$$GROUP/$$IMPL_ID/$$IMPL_VER/; \
+	cp -R $$DEF/. ./policies_config/$$GROUP/$$DEF_ID/$$DEF_VER/
+
+.PHONY: test-ci
+test-ci: stage-policies ## Run integration tests without an anypoint-cli-v4 login
+	@export POLICY_REF_NAME=$(POLICY_REF_NAME); cargo test -- --nocapture --test-threads=1
 
 FORMAT     ?=
 OUTPUT_PATH ?=
