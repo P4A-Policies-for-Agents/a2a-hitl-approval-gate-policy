@@ -1,14 +1,14 @@
 # Copyright 2026 Salesforce, Inc. All rights reserved.
 [package]
 name = "a2a_hitl_approval_gate"
-version = "2.2.1"
+version = "2.2.2"
 rust-version = "1.97.0"
 edition = "2021"
 resolver = "2"
 
 [package.metadata.anypoint]
 group_id = "00000000-0000-0000-0000-000000000000"
-definition_asset_id = { name = "a2a-hitl-approval-gate", version = "2.2.1" }
+definition_asset_id = { name = "a2a-hitl-approval-gate", version = "2.2.2" }
 implementation_asset_id = "a2a-hitl-approval-gate-flex"
 
 [lib]
