@@ -1,7 +1,7 @@
 export PDK_COMPATIBILITY_VERSION = 1.4.0
 TARGET                	:= wasm32-wasip1
 TARGET_DIR            	:= target/$(TARGET)/release
-BUILD_POLICY_DIR        := target
+BUILD_POLICY_DIR        := target/$(TARGET)/release
 CARGO_ANYPOINT        	:= cargo-anypoint
 FLAGS                  	= 
 CRATE_NAME		        = $(shell cargo anypoint get-name)
